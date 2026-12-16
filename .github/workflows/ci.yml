@@ -19,20 +19,8 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install pipx
-        run: python -m pip install --upgrade pip pipx
-
-      - name: Configure private pipx paths
-        run: |
-          echo "PIPX_HOME=$RUNNER_TEMP/pipx" >> "$GITHUB_ENV"
-          echo "PIPX_BIN_DIR=$RUNNER_TEMP/pipx-bin" >> "$GITHUB_ENV"
-          echo "$RUNNER_TEMP/pipx-bin" >> "$GITHUB_PATH"
-
       - name: Install Poetry
-        run: pipx install poetry
-
-      - name: Add poetry-dynamic-versioning plugin
-        run: pipx inject poetry "poetry-dynamic-versioning[plugin]"
+        run: python -m pip install poetry "poetry-dynamic-versioning[plugin]"
 
       - name: Install dependencies
         run: poetry install --with dev --no-interaction
