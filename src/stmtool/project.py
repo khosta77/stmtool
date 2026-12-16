@@ -1,10 +1,12 @@
 """Project scaffolding and SDK-cache helpers used by the stmtool CLI."""
 
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 from stmtool.i18n import t
@@ -14,7 +16,7 @@ if sys.version_info >= (3, 11):
 else:
     import tomli as tomllib
 
-_CHIP_RE = re.compile(r"^STM32[A-Z]\d{3}[A-Z]{2}$")
+_CHIP_RE = re.compile(r"^STM32[A-Z0-9]{4}[A-Z]{2}$")
 _DEFAULT_REPO = "https://github.com/khosta77/stm32-sdk.git"
 
 
@@ -48,6 +50,16 @@ __pycache__/
 
 
 _SDK_CACHE_DIR = Path.home() / ".stmtool" / "stm32-sdk"
+_DEFAULT_SNAPSHOT_DIR = Path.home() / ".stmtool" / "snapshots"
+
+
+@dataclass(frozen=True)
+class SdkCheckout:
+    """Resolved SDK checkout with its pinned commit and source label."""
+
+    path: Path
+    sha: str | None
+    source: str
 
 
 def _is_sdk_root(p: Path) -> bool:
@@ -102,26 +114,166 @@ def _checkout_version(repo_dir: Path, version: str) -> None:
         )
 
 
-def resolve_sdk_root(version: str = "develop") -> Path:
-    """Locate the SDK root via ``STMSDK_PATH``, project ancestors, or cache."""
+def _git(args: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _ref_candidates(version: str) -> list[str]:
+    if version == "develop":
+        return ["develop", "refs/remotes/origin/develop", "HEAD"]
+    return [f"v{version}", version, f"refs/tags/v{version}"]
+
+
+def _resolve_local_ref(path: Path, version: str) -> str | None:
+    if not (path / ".git").exists():
+        if version == "develop":
+            return None
+        raise RuntimeError(
+            f"SDK ref '{version}' cannot be resolved: {path} is not a git repository"
+        )
+    for ref in _ref_candidates(version):
+        result = _git(["-C", str(path), "rev-parse", "--verify", f"{ref}^{{commit}}"])
+        if result.returncode == 0 and result.stdout.strip():
+            return result.stdout.strip()
+    raise RuntimeError(f"SDK ref '{version}' not found in {path}")
+
+
+def _snapshot_root() -> Path:
+    override = os.environ.get("STMTOOL_SNAPSHOT_DIR")
+    if override:
+        return Path(override)
+    return _DEFAULT_SNAPSHOT_DIR
+
+
+def _snapshot_for(cache: Path, sha: str) -> Path:
+    snapshots = _snapshot_root()
+    target = snapshots / sha
+    if _is_sdk_root(target):
+        return target
+    snapshots.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        shutil.rmtree(target)
+    result = _git(["-C", str(cache), "worktree", "add", "--detach", str(target), sha])
+    if result.returncode != 0:
+        raise RuntimeError(f"failed to create SDK snapshot {sha}: {result.stderr.strip()}")
+    if not _is_sdk_root(target):
+        raise RuntimeError(f"SDK snapshot {sha} is incomplete: {target}")
+    return target
+
+
+def resolve_sdk_checkout(version: str = "develop") -> SdkCheckout:
+    """Resolve ``version`` to an immutable checkout.
+
+    Priority: ``STMSDK_PATH`` (local checkout, kept as-is) wins over the
+    cached SDK clone; a cache hit is pinned by SHA into a per-SHA snapshot
+    directory so concurrent builds of different refs never share a checkout.
+    """
     env_path = os.environ.get("STMSDK_PATH")
     if env_path:
         p = Path(env_path)
         if _is_sdk_root(p):
-            return p
+            sha = _resolve_local_ref(p, version)
+            return SdkCheckout(path=p, sha=sha, source="STMSDK_PATH")
 
     current = Path(__file__).resolve()
     for parent in current.parents:
         if _is_sdk_root(parent):
-            return parent
+            sha = _resolve_local_ref(parent, version)
+            return SdkCheckout(path=parent, sha=sha, source="ancestor")
 
-    if _is_sdk_root(_SDK_CACHE_DIR):
-        _checkout_version(_SDK_CACHE_DIR, version)
-        return _SDK_CACHE_DIR
+    cache = _SDK_CACHE_DIR
+    if not _is_sdk_root(cache):
+        cache = _clone_sdk_cache()
+    sha = _resolve_local_ref(cache, version)
+    if sha is None:
+        sha = _resolve_local_ref(cache, "develop")
+    if sha is None:
+        raise RuntimeError(f"SDK ref '{version}' cannot be resolved in {cache}")
+    snapshot = _snapshot_for(cache, sha)
+    return SdkCheckout(path=snapshot, sha=sha, source="cache")
 
-    _clone_sdk_cache()
-    _checkout_version(_SDK_CACHE_DIR, version)
-    return _SDK_CACHE_DIR
+
+def resolve_sdk_root(version: str = "develop") -> Path:
+    """Locate the SDK root via ``STMSDK_PATH``, project ancestors, or cache."""
+    return resolve_sdk_checkout(version).path
+
+
+def sdk_revision(path: Path) -> str | None:
+    """Return the commit SHA of an SDK checkout, or ``None`` if not a repository."""
+    if not (path / ".git").exists():
+        return None
+    result = _git(["-C", str(path), "rev-parse", "HEAD"])
+    if result.returncode != 0:
+        return None
+    return result.stdout.strip() or None
+
+
+def _load_json(path: Path) -> dict[str, object] | None:
+    if not path.is_file():
+        return None
+    data = json.loads(path.read_text())
+    if not isinstance(data, dict):
+        return None
+    return dict(data)
+
+
+def load_chip_catalog(sdk_root: Path) -> list[str]:
+    """Return supported chip ids from ``sdk/chips.json`` (empty for old SDKs)."""
+    path = sdk_root / "sdk" / "chips.json"
+    if not path.is_file():
+        return []
+    data = _load_json(path) or {}
+    families = data.get("families")
+    if not isinstance(families, dict):
+        return []
+    chips: list[str] = []
+    for entry in families.values():
+        if not isinstance(entry, dict) or not entry.get("supported"):
+            continue
+        listed = entry.get("chips", [])
+        if isinstance(listed, list):
+            chips.extend(str(chip) for chip in listed)
+    return sorted(set(chips))
+
+
+def load_board_catalog(sdk_root: Path) -> dict[str, dict[str, object]]:
+    """Return board profiles from ``sdk/boards.json`` (empty for old SDKs)."""
+    path = sdk_root / "sdk" / "boards.json"
+    if not path.is_file():
+        return {}
+    data = _load_json(path) or {}
+    boards = data.get("boards")
+    if not isinstance(boards, dict):
+        return {}
+    result: dict[str, dict[str, object]] = {}
+    for name, entry in boards.items():
+        if isinstance(entry, dict):
+            result[str(name)] = dict(entry)
+    return result
+
+
+def validate_chip_supported(sdk_root: Path, chip: str) -> None:
+    """Reject a chip absent from the SDK catalog, if the SDK ships one."""
+    catalog = load_chip_catalog(sdk_root)
+    if catalog and chip.upper() not in catalog:
+        raise ValueError(
+            f"chip {chip.upper()} is not supported by SDK at {sdk_root} "
+            f"(supported: {', '.join(catalog)})"
+        )
+
+
+def validate_sdk_compat(sdk_root: Path, *, needs_kconfig: bool = True) -> None:
+    """Early compatibility check for the manifest/project model."""
+    if needs_kconfig and not (sdk_root / "sdk" / "Kconfig").is_file():
+        raise RuntimeError(
+            f"SDK at {sdk_root} ships no Kconfig tree (sdk/Kconfig); need SDK >= v0.2.2"
+        )
 
 
 def list_templates(sdk_root: Path) -> list[dict[str, str]]:

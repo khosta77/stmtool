@@ -33,7 +33,31 @@ def chip_kconfig_fragment(chip: str) -> str:
     )
 
 
-def run_menuconfig(sdk_root: Path, chip: str, project_dir: Path) -> int:
+def _write_chip_fragment(sdk_root: Path, chip: str, destination: Path) -> None:
+    script = sdk_root / "sdk" / "scripts" / "kconfig" / "genconfig.py"
+    if script.is_file():
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(script),
+                "--chip",
+                chip,
+                "--write-chip-fragment",
+                str(destination),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if result.returncode == 0 and destination.is_file():
+            return
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(chip_kconfig_fragment(chip))
+
+
+def run_menuconfig(
+    sdk_root: Path, chip: str, project_dir: Path, dotconfig: Path | None = None
+) -> int:
     """Open the kconfiglib menuconfig TUI for the project's ``.config``.
 
     Saving inside the TUI writes ``project_dir/.config``; opening a project
@@ -43,14 +67,18 @@ def run_menuconfig(sdk_root: Path, chip: str, project_dir: Path) -> int:
     kconfig_root = sdk_root / "sdk" / "Kconfig"
     if not kconfig_root.is_file():
         raise RuntimeError(t("kconfig_tree_missing", sdk=str(sdk_root)))
-    gen_dir = project_dir / "out" / "generated"
+    config_file = dotconfig if dotconfig is not None else project_dir / ".config"
+    config_file.parent.mkdir(parents=True, exist_ok=True)
+    gen_dir = config_file.parent / "out" / "generated"
+    if config_file.parent == project_dir:
+        gen_dir = project_dir / "out" / "generated"
     gen_dir.mkdir(parents=True, exist_ok=True)
     fragment = gen_dir / "Kconfig.chip"
-    fragment.write_text(chip_kconfig_fragment(chip))
+    _write_chip_fragment(sdk_root, chip, fragment)
 
     env = os.environ.copy()
     env["srctree"] = str(sdk_root / "sdk")
-    env["KCONFIG_CONFIG"] = str(project_dir / ".config")
+    env["KCONFIG_CONFIG"] = str(config_file)
     env["STM32_KCONFIG_CHIP_FRAGMENT"] = str(fragment)
 
     result = subprocess.run(

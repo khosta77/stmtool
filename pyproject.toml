@@ -13,6 +13,10 @@ typer = { extras = ["all"], version = ">=0.9" }
 rich = ">=13.0"
 tomli = { version = ">=2.0", python = "<3.11" }
 kconfiglib = ">=14.1.0"
+mcp = { version = ">=1.0", optional = true }
+
+[tool.poetry.extras]
+mcp = ["mcp"]
 
 [tool.poetry.group.dev.dependencies]
 pytest = ">=8"

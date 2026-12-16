@@ -5,7 +5,7 @@ from __future__ import annotations
 import sys
 from typing import Any
 
-from stmtool.project import resolve_sdk_root
+from stmtool.project import load_board_catalog, load_chip_catalog, resolve_sdk_root
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -27,14 +27,31 @@ _CHIPS = [
     "STM32F439VI",
     "STM32F439ZI",
     "STM32F446RE",
+    "STM32G0B1CC",
 ]
 
 _FLASH_TOOLS = ["stlink", "openocd", "pyocd", "jlink"]
 
 
 def complete_chip(incomplete: str) -> list[str]:
-    """Autocomplete known STM32 chip identifiers."""
-    return [c for c in _CHIPS if c.startswith(incomplete.upper())]
+    """Autocomplete chips from the selected SDK catalog with legacy fallback."""
+    chips = list(_CHIPS)
+    try:
+        catalog = load_chip_catalog(resolve_sdk_root())
+        if catalog:
+            chips = catalog
+    except (RuntimeError, OSError, ImportError, ValueError):
+        pass
+    return [c for c in chips if c.startswith(incomplete.upper())]
+
+
+def complete_board(incomplete: str) -> list[str]:
+    """Autocomplete boards from the selected SDK board catalog."""
+    try:
+        boards = load_board_catalog(resolve_sdk_root())
+    except (RuntimeError, OSError, ImportError, ValueError):
+        return []
+    return sorted(name for name in boards if name.startswith(incomplete))
 
 
 def _load_template_names(incomplete: str) -> list[str]:
