@@ -4,13 +4,23 @@ from __future__ import annotations
 
 import json
 import shutil
-import subprocess
 import sys
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from stmtool.artifacts import MANIFEST_FORMAT, QEMU_KIND, docker_prefix, sha256_file
+from stmtool.artifacts import (
+    MANIFEST_FORMAT,
+    QEMU_KIND,
+    atomic_publish_directory,
+    cmake_build_command,
+    cmake_configure_options,
+    docker_prefix,
+    run_logged,
+    sha256_file,
+    verify_manifest,
+)
 from stmtool.config import Selection, select_target, write_merged_config
 
 EXIT_PASS = 0
@@ -111,46 +121,55 @@ def _qemu_build_command(
     build_rel = build_dir.resolve().relative_to(selection.project_root.resolve()).as_posix()
     config_rel = config_path.resolve().relative_to(selection.root.resolve()).as_posix()
     workdir = "/workspace" if workdir_rel == "." else f"/workspace/{workdir_rel}"
-    verbose_flag = " --verbose" if request.verbose else ""
-    script = (
-        f"cmake -G Ninja -B {build_rel} -S . -DSTM32_CHIP={selection.project.chip}"
-        " -DSTM32_SDK=/sdk-repo/sdk"
-        f" -DSTM32_DOTCONFIG=/workspace/{config_rel}"
-        f" -DSTM32_QEMU_PROFILE={request.model} -DCMAKE_BUILD_TYPE=Debug"
-        f" && cmake --build {build_rel}{verbose_flag}"
+    cmake_args = [
+        *cmake_configure_options(build_rel, "."),
+        f"-DSTM32_CHIP={selection.project.chip}",
+        "-DSTM32_SDK=/sdk-repo/sdk",
+        f"-DSTM32_DOTCONFIG=/workspace/{config_rel}",
+        f"-DSTM32_QEMU_PROFILE={request.model}",
+        f"-DSTM32_APP={selection.app_name or 'app'}",
+        "-DCMAKE_BUILD_TYPE=Debug",
+    ]
+    prefix = docker_prefix(selection.root, request.sdk.root, request.sdk.docker_image, workdir)
+    return cmake_build_command(
+        prefix,
+        build_rel,
+        cmake_args,
+        verbose=request.verbose,
     )
-    cmd = docker_prefix(selection.root, request.sdk.root, request.sdk.docker_image, workdir)
-    cmd.extend(["bash", "-c", script])
-    return cmd
 
 
 def _publish_qemu_elf(request: QemuBuildRequest, elf: Path) -> Path:
     selection = request.selection
     output_dir = qemu_output_dir(selection.root, selection, request.model)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    target = output_dir / "firmware.elf"
-    shutil.copy2(elf, target)
-    manifest: dict[str, Any] = {
-        "format": MANIFEST_FORMAT,
-        "kind": QEMU_KIND,
-        "platform": "qemu",
-        "model": request.model,
-        "project": selection.group_project if selection.group is not None else None,
-        "app": selection.app_name,
-        "board": selection.project.board,
-        "chip": selection.project.chip,
-        "sdk_version": request.sdk.version,
-        "sdk_sha": request.sdk.sha,
-        "artifacts": {
-            "elf": {
-                "path": "firmware.elf",
-                "sha256": sha256_file(target),
-                "size": target.stat().st_size,
-            }
-        },
-    }
-    (output_dir / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
-    return target
+    manifest: dict[str, Any] = {}
+    with atomic_publish_directory(output_dir) as staging:
+        target = staging / "firmware.elf"
+        shutil.copy2(elf, target)
+        manifest = {
+            "format": MANIFEST_FORMAT,
+            "kind": QEMU_KIND,
+            "platform": "qemu",
+            "model": request.model,
+            "project": selection.group_project if selection.group is not None else None,
+            "app": selection.app_name,
+            "board": selection.project.board,
+            "chip": selection.project.chip,
+            "sdk_version": request.sdk.version,
+            "sdk_sha": request.sdk.sha,
+            "artifacts": {
+                "elf": {
+                    "path": "firmware.elf",
+                    "sha256": sha256_file(target),
+                    "size": target.stat().st_size,
+                }
+            },
+        }
+        (staging / "manifest.json").write_text(
+            json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+        )
+        verify_manifest(manifest, staging / "manifest.json", expected_kind=QEMU_KIND)
+    return output_dir / "firmware.elf"
 
 
 def build_qemu_elf(request: QemuBuildRequest) -> Path:
@@ -160,12 +179,12 @@ def build_qemu_elf(request: QemuBuildRequest) -> Path:
     workdir_rel = selection.project_root.resolve().relative_to(root.resolve()).as_posix()
     project = selection.group_project or selection.project.name
     base = selection.project_root / ".stmtool" / "build" / project
-    base = base / (selection.app_name or "app") / "qemu" / request.model
+    base = base / (selection.app_name or "app") / "qemu" / request.model / uuid.uuid4().hex
     config_path = write_merged_config(selection, base)
     build_dir = base / "build"
     build_dir.mkdir(parents=True, exist_ok=True)
     cmd = _qemu_build_command(request, config_path, build_dir, workdir_rel)
-    completed = subprocess.run(cmd, check=False)
+    completed = run_logged(cmd)
     if int(getattr(completed, "returncode", 1)) != 0:
         raise QemuError("QEMU CMake build failed")
     candidates = sorted(p for p in build_dir.glob("*.elf") if "CMakeFiles" not in p.parts)
@@ -184,29 +203,69 @@ def _status_to_exit(status: str) -> int:
     return EXIT_INFRA
 
 
-def _normalise_result(result_path: Path, model: str, code: int) -> str:
-    status = {EXIT_PASS: "pass", EXIT_FAIL: "fail", EXIT_TIMEOUT: "timeout"}.get(
-        code, "infra_error"
-    )
-    if not result_path.is_file():
-        result_path.write_text(json.dumps({"status": status, "profile": model}) + "\n")
-        return status
-    try:
-        payload = json.loads(result_path.read_text())
-    except json.JSONDecodeError:
-        payload = {"status": status}
-    if not isinstance(payload, dict):
-        payload = {"status": status}
-    payload.setdefault("status", status)
+_RESULT_STATUSES = frozenset({"pass", "fail", "timeout", "infra_error"})
+
+
+def _status_for_code(code: int) -> str:
+    if code == EXIT_PASS:
+        return "pass"
+    if code == EXIT_FAIL:
+        return "fail"
+    if code == EXIT_TIMEOUT:
+        return "timeout"
+    return "infra_error"
+
+
+def _normalise_result(
+    report_path: Path,
+    canonical_path: Path,
+    model: str,
+    code: int,
+    elf: Path,
+) -> str:
+    status = _status_for_code(code)
+    payload: dict[str, Any] = {}
+    if report_path.is_file():
+        try:
+            loaded = json.loads(report_path.read_text())
+        except (OSError, json.JSONDecodeError):
+            loaded = {}
+        if isinstance(loaded, dict):
+            payload = dict(loaded)
+    if payload:
+        reported = payload.get("status")
+        if isinstance(reported, str) and reported in _RESULT_STATUSES:
+            status = reported
+        elf_field = payload.get("elf")
+        if elf_field is not None and Path(str(elf_field)).resolve() != elf.resolve():
+            status = "infra_error"
+            payload["error"] = "result report belongs to another ELF"
+        sha_field = payload.get("elf_sha256")
+        if sha_field is not None:
+            actual_sha = sha256_file(elf) if elf.is_file() else None
+            if not isinstance(sha_field, str) or sha_field != actual_sha:
+                status = "infra_error"
+                payload["error"] = "result report ELF checksum mismatch"
+    else:
+        payload = {
+            "status": status,
+            "error": "QEMU launcher produced no result report",
+        }
+    if code != EXIT_PASS and status == "pass":
+        status = _status_for_code(code)
+        payload["error"] = f"QEMU launcher exited with code {code}"
+    payload["status"] = status
     payload["profile"] = model
-    payload["result"] = payload.get("status")
-    result_path.write_text(json.dumps(payload, indent=2) + "\n")
-    return str(payload.get("status", status))
+    payload["result"] = status
+    canonical_path.write_text(json.dumps(payload, indent=2) + "\n")
+    return status
 
 
 def run_qemu_profile(selection: Selection, model: str, sdk_root: Path, elf: Path) -> int:
     """Run the published ELF under QEMU and normalise the structured result."""
     result_path = elf.parent / "result.json"
+    report_path = elf.parent / f".result-{uuid.uuid4().hex}.json"
+    result_path.unlink(missing_ok=True)
     script = sdk_root / "sdk" / "scripts" / "qemu" / "run_smoke.py"
     cmd = [
         sys.executable,
@@ -216,11 +275,17 @@ def run_qemu_profile(selection: Selection, model: str, sdk_root: Path, elf: Path
         "--profile",
         str(profile_path(selection, model)),
         "--result-json",
-        str(result_path),
+        str(report_path),
     ]
-    completed = subprocess.run(cmd, check=False)
-    code = int(getattr(completed, "returncode", 1))
-    status = _normalise_result(result_path, model, code)
+    try:
+        completed = run_logged(cmd)
+        code = int(getattr(completed, "returncode", 1))
+    except OSError:
+        code = 2
+    try:
+        status = _normalise_result(report_path, result_path, model, code, elf)
+    finally:
+        report_path.unlink(missing_ok=True)
     return _status_to_exit(status)
 
 
