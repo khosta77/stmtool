@@ -118,18 +118,27 @@ def test_create_project_refuses_existing_dir(
         create_project("demo", "STM32F407VG", "blink")
 
 
-def test_create_project_with_claude_skipped_when_template_missing(
+def test_create_project_defaults_generate_agents_and_claude_import(
     tmp_template_dir: Path,
     stmsdk_env: Path,
     project_workdir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    (tmp_template_dir / "AGENTS.md.template").write_text(
+        "# @PROJECT_NAME@ for @STM32_CHIP@ on @SDK_VERSION@\n"
+    )
     _silence_git(monkeypatch)
-    out = create_project("demo", "STM32F407VG", "blink", with_claude=True)
-    assert not (out / "CLAUDE.md").exists()
+    out = create_project("demo", "STM32F407VG", "blink", sdk_version="0.2.4")
+    agents = out / "AGENTS.md"
+    claude = out / "CLAUDE.md"
+    assert agents.exists()
+    assert agents.read_text() == "# demo for STM32F407VG on 0.2.4\n"
+    assert claude.read_text() == "@AGENTS.md\n"
+    assert not (out / "AGENTS.md.template").exists()
+    assert not (out / "CLAUDE.md.template").exists()
 
 
-def test_create_project_with_claude_emits_file(
+def test_create_project_reads_legacy_claude_template_as_agents(
     tmp_template_dir: Path,
     stmsdk_env: Path,
     project_workdir: Path,
@@ -137,10 +146,63 @@ def test_create_project_with_claude_emits_file(
 ) -> None:
     (tmp_template_dir / "CLAUDE.md.template").write_text("# @PROJECT_NAME@ for @STM32_CHIP@\n")
     _silence_git(monkeypatch)
-    out = create_project("demo", "STM32F407VG", "blink", with_claude=True)
-    claude = out / "CLAUDE.md"
-    assert claude.exists()
-    assert "demo for STM32F407VG" in claude.read_text()
+    out = create_project("demo", "STM32F407VG", "blink")
+    assert (out / "AGENTS.md").read_text() == "# demo for STM32F407VG\n"
+    assert (out / "CLAUDE.md").read_text() == "@AGENTS.md\n"
+    assert "demo for STM32F407VG" not in (out / "CLAUDE.md").read_text()
+
+
+def test_create_project_without_instruction_template_writes_short_agents(
+    tmp_template_dir: Path,
+    stmsdk_env: Path,
+    project_workdir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _silence_git(monkeypatch)
+    out = create_project("demo", "STM32F407VG", "blink")
+    agents = (out / "AGENTS.md").read_text()
+    assert "# demo" in agents
+    assert "STM32F407VG" in agents
+    assert "stmtool build" in agents
+    assert "stmtool test" in agents
+    assert (out / "CLAUDE.md").read_text() == "@AGENTS.md\n"
+
+
+def test_create_project_prefers_agents_template_over_claude_template(
+    tmp_template_dir: Path,
+    stmsdk_env: Path,
+    project_workdir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_template_dir / "AGENTS.md.template").write_text("# agents for @PROJECT_NAME@\n")
+    (tmp_template_dir / "CLAUDE.md.template").write_text("# claude for @PROJECT_NAME@\n")
+    _silence_git(monkeypatch)
+    out = create_project("demo", "STM32F407VG", "blink")
+    agents = (out / "AGENTS.md").read_text()
+    assert agents == "# agents for demo\n"
+    assert "claude" not in agents
+    assert (out / "CLAUDE.md").read_text() == "@AGENTS.md\n"
+
+
+def test_create_project_with_claude_matches_default(
+    tmp_template_dir: Path,
+    stmsdk_env: Path,
+    project_workdir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_template_dir / "AGENTS.md.template").write_text("# @PROJECT_NAME@\n")
+    _silence_git(monkeypatch)
+    first = project_workdir / "first"
+    second = project_workdir / "second"
+    first.mkdir()
+    second.mkdir()
+    monkeypatch.chdir(first)
+    default = create_project("demo", "STM32F407VG", "blink")
+    monkeypatch.chdir(second)
+    flagged = create_project("demo", "STM32F407VG", "blink", with_claude=True)
+    assert (default / "CLAUDE.md").read_text() == "@AGENTS.md\n"
+    assert (flagged / "CLAUDE.md").read_text() == (default / "CLAUDE.md").read_text()
+    assert (flagged / "AGENTS.md").read_text() == (default / "AGENTS.md").read_text()
 
 
 def test_create_project_writes_dotconfig_from_defconfig(

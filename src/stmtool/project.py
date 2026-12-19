@@ -48,6 +48,21 @@ __pycache__/
 .DS_Store
 """
 
+_CLAUDE_IMPORT = "@AGENTS.md\n"
+
+_DEFAULT_AGENTS = """\
+# @PROJECT_NAME@
+
+STM32 @STM32_CHIP@ project on stm32-sdk @SDK_VERSION@.
+
+## Build and test
+
+```bash
+stmtool build
+stmtool test
+```
+"""
+
 
 _SDK_CACHE_DIR = Path.home() / ".stmtool" / "stm32-sdk"
 _DEFAULT_SNAPSHOT_DIR = Path.home() / ".stmtool" / "snapshots"
@@ -328,6 +343,79 @@ def discover_template(sdk_root: Path, template_name: str) -> Path:
     raise RuntimeError(t("template_not_found", name=template_name, available=", ".join(available)))
 
 
+def _render_template(
+    path: Path,
+    *,
+    name: str,
+    chip: str,
+    sdk_version: str,
+) -> str:
+    content = path.read_text()
+    content = content.replace("@PROJECT_NAME@", name)
+    content = content.replace("@STM32_CHIP@", chip)
+    content = content.replace("@SDK_VERSION@", sdk_version)
+    return content
+
+
+def _instruction_template(tpl_dir: Path) -> Path | None:
+    agents = tpl_dir / "AGENTS.md.template"
+    if agents.is_file():
+        return agents
+    legacy = tpl_dir / "CLAUDE.md.template"
+    if legacy.is_file():
+        return legacy
+    return None
+
+
+def _write_instructions(
+    target: Path,
+    tpl_dir: Path,
+    *,
+    name: str,
+    chip: str,
+    sdk_version: str,
+) -> None:
+    source = _instruction_template(tpl_dir)
+    if source is None:
+        content = _DEFAULT_AGENTS.replace("@PROJECT_NAME@", name)
+        content = content.replace("@STM32_CHIP@", chip)
+        content = content.replace("@SDK_VERSION@", sdk_version)
+    else:
+        content = _render_template(source, name=name, chip=chip, sdk_version=sdk_version)
+    (target / "AGENTS.md").write_text(content)
+    (target / "CLAUDE.md").write_text(_CLAUDE_IMPORT)
+
+
+def _copy_template(
+    tpl_dir: Path,
+    target: Path,
+    *,
+    name: str,
+    chip: str,
+    sdk_version: str,
+) -> None:
+    for item in sorted(tpl_dir.iterdir()):
+        if item.name == "template.toml":
+            continue
+        if item.name in {"AGENTS.md.template", "CLAUDE.md.template"}:
+            continue
+        # The template defconfig becomes the project's .config (Kconfig is
+        # the single source of truth for firmware content since SDK v0.2.2).
+        if item.name == "defconfig":
+            (target / ".config").write_text(item.read_text())
+            continue
+
+        if item.suffix == ".template":
+            dest = target / item.stem
+            dest.write_text(_render_template(item, name=name, chip=chip, sdk_version=sdk_version))
+        elif item.name.endswith((".cpp", ".c", ".h")):
+            shutil.copy2(item, target / "src" / item.name)
+        elif item.is_dir():
+            shutil.copytree(item, target / item.name)
+        else:
+            shutil.copy2(item, target / item.name)
+
+
 def create_project(
     name: str,
     chip: str,
@@ -336,7 +424,12 @@ def create_project(
     with_claude: bool = False,
     sdk_version: str = "develop",
 ) -> Path:
-    """Create a new STM32 project directory from a template under the cwd."""
+    """Create a new STM32 project directory from a template under the cwd.
+
+    ``with_claude`` is kept for compatibility; ``AGENTS.md`` and the
+    ``CLAUDE.md`` import are always generated.
+    """
+    del with_claude
     sdk_root = resolve_sdk_root()
     tpl_dir = discover_template(sdk_root, template_name)
 
@@ -364,30 +457,8 @@ def create_project(
     target.mkdir()
     (target / "src").mkdir()
 
-    for item in sorted(tpl_dir.iterdir()):
-        if item.name == "template.toml":
-            continue
-        if item.name == "CLAUDE.md.template" and not with_claude:
-            continue
-        # The template defconfig becomes the project's .config (Kconfig is
-        # the single source of truth for firmware content since SDK v0.2.2).
-        if item.name == "defconfig":
-            (target / ".config").write_text(item.read_text())
-            continue
-
-        if item.suffix == ".template":
-            content = item.read_text()
-            content = content.replace("@PROJECT_NAME@", name)
-            content = content.replace("@STM32_CHIP@", chip)
-            content = content.replace("@SDK_VERSION@", sdk_version)
-            dest = target / item.stem
-            dest.write_text(content)
-        elif item.name.endswith((".cpp", ".c", ".h")):
-            shutil.copy2(item, target / "src" / item.name)
-        elif item.is_dir():
-            shutil.copytree(item, target / item.name)
-        else:
-            shutil.copy2(item, target / item.name)
+    _copy_template(tpl_dir, target, name=name, chip=chip, sdk_version=sdk_version)
+    _write_instructions(target, tpl_dir, name=name, chip=chip, sdk_version=sdk_version)
 
     (target / ".gitignore").write_text(_GITIGNORE)
     (target / "README.md").write_text(f"# {name}\n")

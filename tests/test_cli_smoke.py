@@ -31,6 +31,64 @@ def test_project_templates_empty_exits_nonzero(stmsdk_env: Path) -> None:
     assert result.exit_code != 0
 
 
+def test_project_create_generates_agents_and_claude_by_default(
+    tmp_template_dir: Path,
+    stmsdk_env: Path,
+    project_workdir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_template_dir / "AGENTS.md.template").write_text("# @PROJECT_NAME@\n")
+    monkeypatch.setattr("stmtool.project.subprocess.run", lambda *a, **kw: None)
+    result = runner.invoke(
+        app,
+        ["project", "create", "demo", "--chip", "STM32F407VG", "--template", "blink"],
+    )
+    assert result.exit_code == 0
+    out = project_workdir / "demo"
+    assert (out / "AGENTS.md").read_text() == "# demo\n"
+    assert (out / "CLAUDE.md").read_text() == "@AGENTS.md\n"
+
+
+def test_project_create_with_claude_matches_default(
+    tmp_template_dir: Path,
+    stmsdk_env: Path,
+    project_workdir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_template_dir / "CLAUDE.md.template").write_text("# @PROJECT_NAME@\n")
+    monkeypatch.setattr("stmtool.project.subprocess.run", lambda *a, **kw: None)
+    default = runner.invoke(
+        app,
+        ["project", "create", "default-demo", "--chip", "STM32F407VG", "--template", "blink"],
+    )
+    flagged = runner.invoke(
+        app,
+        [
+            "project",
+            "create",
+            "flagged-demo",
+            "--chip",
+            "STM32F407VG",
+            "--template",
+            "blink",
+            "--with-claude",
+        ],
+    )
+    assert default.exit_code == 0
+    assert flagged.exit_code == 0
+    assert (project_workdir / "default-demo" / "AGENTS.md").read_text() == "# default-demo\n"
+    assert (project_workdir / "flagged-demo" / "AGENTS.md").read_text() == "# flagged-demo\n"
+    assert (project_workdir / "default-demo" / "CLAUDE.md").read_text() == "@AGENTS.md\n"
+    assert (project_workdir / "flagged-demo" / "CLAUDE.md").read_text() == "@AGENTS.md\n"
+
+
+def test_project_create_help_mentions_agents_default() -> None:
+    result = runner.invoke(app, ["project", "create", "--help"])
+    assert result.exit_code == 0
+    assert "AGENTS.md" in result.stdout
+    assert "--with-claude" in result.stdout
+
+
 def test_doctor_handles_missing_tools() -> None:
     with patch("stmtool.cli.subprocess.run", side_effect=FileNotFoundError):
         result = runner.invoke(app, ["doctor"])
