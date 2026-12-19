@@ -2,8 +2,8 @@
 
 import os
 import re
-import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import typer
@@ -12,11 +12,39 @@ from rich.table import Table
 
 from stmtool import __version__
 from stmtool import sdk as sdk_module
-from stmtool.completions import complete_chip, complete_flash_tool, complete_template
-from stmtool.config import load_config
+from stmtool.artifacts import SdkIdentity, docker_prefix
+from stmtool.builder import (
+    BuildMode,
+    BuildOptions,
+    BuildPlan,
+    SelectionOptions,
+    plan_build,
+    run_build,
+)
+from stmtool.completions import (
+    complete_chip,
+    complete_flash_tool,
+    complete_template_cli,
+)
+from stmtool.config import (
+    ManifestError,
+    Selection,
+    merged_config_text,
+    saved_config_path,
+    select_target,
+)
 from stmtool.i18n import t
 from stmtool.kconfig import run_menuconfig
-from stmtool.project import create_project, list_templates, resolve_sdk_root
+from stmtool.mcp import McpServer
+from stmtool.project import (
+    create_project,
+    list_templates,
+    resolve_sdk_checkout,
+    resolve_sdk_root,
+    validate_chip_supported,
+)
+from stmtool.qemu import QemuError, QemuRunOptions, QemuSdk, QemuSelection, run_qemu
+from stmtool.service import flash_execute, flash_plan
 
 app = typer.Typer(name="stmtool", help=t("app_help"), no_args_is_help=True)
 project_app = typer.Typer(help=t("project_help"))
@@ -24,6 +52,9 @@ app.add_typer(project_app, name="project")
 
 sdk_app = typer.Typer(help=t("sdk_help"))
 app.add_typer(sdk_app, name="sdk")
+
+mcp_app = typer.Typer(help="Local MCP server")
+app.add_typer(mcp_app, name="mcp")
 
 console = Console()
 
@@ -49,20 +80,17 @@ def project_create(
     name: str = typer.Argument(..., help=t("project_name_help")),
     chip: str = typer.Option(..., "--chip", help=t("chip_help"), autocompletion=complete_chip),
     template: str = typer.Option(
-        "blink", "--template", help=t("template_help"), autocompletion=complete_template
+        "blink", "--template", help=t("template_help"), autocompletion=complete_template_cli
     ),
     with_claude: bool = typer.Option(False, "--with-claude", help=t("create_claude_help")),
 ) -> None:
     """Generate a new STM32 project directory from a template."""
     try:
+        validate_chip_supported(resolve_sdk_root(), chip)
         with console.status(t("initializing_git")):
             path = create_project(name, chip, template, with_claude=with_claude)
         console.print(f"[bold green]{t('project_created', name=name, path=str(path))}[/bold green]")
-        if with_claude:
-            if (path / "CLAUDE.md").exists():
-                console.print(f"[green]{t('create_claude_added')}[/green]")
-            else:
-                console.print(f"[yellow]{t('create_claude_missing', template=template)}[/yellow]")
+        console.print(f"[green]{t('create_claude_added')}[/green]")
     except (RuntimeError, ValueError, FileExistsError) as e:
         console.print(f"[red]{e}[/red]")
         raise typer.Exit(code=1) from e
@@ -83,124 +111,218 @@ def project_templates() -> None:
         raise typer.Exit(code=1)
 
     table = Table(title="Available templates")
+    table.add_column("Family", style="cyan")
     table.add_column("Name", style="bold")
     table.add_column("Category")
     table.add_column("Description")
 
     for tpl in templates:
-        table.add_row(tpl["name"], tpl["category"], tpl["description"])
+        table.add_row(tpl["family"], tpl["name"], tpl["category"], tpl["description"])
 
     console.print(table)
 
 
-def _resolve_target_chip(chip: str | None, config: dict[str, object]) -> str:
-    """Pick the chip name from the CLI flag, the project config, or fail loudly."""
-    target_chip = chip
-    if not target_chip:
-        target = config.get("target")
-        if isinstance(target, dict):
-            target_chip = target.get("chip")
-    if not target_chip:
-        console.print(f"[red]{t('no_chip')}[/red]")
-        raise typer.Exit(code=1)
-    return target_chip
+def _parse_extra_args(args: list[str]) -> tuple[str | None, str | None, Path | None]:
+    project: str | None = None
+    app_name: str | None = None
+    config: Path | None = None
+    index = 0
+    while index < len(args):
+        token = args[index]
+        key, _, inline = token.partition("=")
+        if key not in ("--project", "--app", "--config"):
+            raise ManifestError(f"unexpected option: {token}")
+        if inline:
+            value = inline
+            index += 1
+        else:
+            if index + 1 >= len(args):
+                raise ManifestError(f"option {key} requires a value")
+            value = args[index + 1]
+            index += 2
+        if key == "--project":
+            project = value
+        elif key == "--app":
+            app_name = value
+        else:
+            config = Path(value)
+    return project, app_name, config
 
 
-def _build_docker(
-    target_chip: str, sdk_root: Path, build_type: str, verbose_flag: str
-) -> subprocess.CompletedProcess[bytes]:
-    """Run ``cmake`` configure + build inside the SDK Docker image."""
-    cmake_cmd = (
-        f"cmake -G Ninja -B out -DSTM32_CHIP={target_chip} -DSTM32_SDK=/sdk-repo/sdk "
-        f"-DCMAKE_BUILD_TYPE={build_type} && cmake --build out {verbose_flag}"
-    )
-    docker_cmd: list[str] = [
-        "docker",
-        "run",
-        "--rm",
-        "-v",
-        f"{Path.cwd()}:/workspace",
-        "-v",
-        f"{sdk_root}:/sdk-repo:ro",
-        "-w",
-        "/workspace",
-        _docker_image(),
-        "bash",
-        "-c",
-        cmake_cmd,
-    ]
-    msg = t("building", chip=target_chip, build_type=build_type, mode=t("mode_docker"))
+def _preliminary_selection(
+    project: str | None, app_name: str | None, chip: str | None
+) -> Selection | None:
+    try:
+        return select_target(Path.cwd(), project_name=project, app_name=app_name)
+    except ManifestError:
+        if chip is None:
+            raise
+        return None
+
+
+def _print_plan_header(plan: BuildPlan) -> None:
+    if plan.legacy:
+        msg = t(
+            "building",
+            chip=plan.chip,
+            build_type=plan.build_type,
+            mode=t("mode_docker"),
+        )
+        console.print(f"[bold green]{msg}[/bold green]")
+        return
+    sel = plan.selection
+    prefix = f"{sel.group_project}/" if sel is not None and sel.group is not None else ""
+    app_label = sel.app_name if sel is not None and sel.app_name else ""
+    msg = f"Building {prefix}{app_label} ({plan.chip}, {plan.build_type}) in Docker..."
     console.print(f"[bold green]{msg}[/bold green]")
-    return subprocess.run(docker_cmd, check=False)
 
 
-@app.command(help=t("build_help"))
+def _execute_build(options: BuildOptions, sdk: SdkIdentity) -> int:
+    plan = plan_build(Path.cwd(), options, sdk)
+    if options.mode.verbose:
+        for source in plan.config_sources:
+            console.print(f"[dim]config source: {source}[/dim]")
+    _print_plan_header(plan)
+    code = run_build(plan, _docker_image())
+    if code == 0 and plan.publish_dir is not None:
+        console.print(f"[green]Published firmware to {plan.publish_dir}[/green]")
+    return code
+
+
+@app.command(
+    help=t("build_help"),
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+)
 def build(
+    ctx: typer.Context,
     release: bool = typer.Option(False, "--release", help=t("build_release")),
     verbose: bool = typer.Option(False, "--verbose", "-v", help=t("build_verbose")),
     chip: str = typer.Option(None, "--chip", help=t("build_chip"), autocompletion=complete_chip),
     clean: bool = typer.Option(False, "--clean", help=t("build_clean")),
 ) -> None:
-    """Configure and build the current project inside the SDK Docker image."""
-    config: dict[str, object] = {}
-    config_path = Path("stmproject.toml")
-    if config_path.exists():
-        config = load_config(config_path)
-
-    if clean:
-        console.print(f"[yellow]{t('cleaning')}[/yellow]")
-        shutil.rmtree("out", ignore_errors=True)
-
-    sdk_section = config.get("sdk")
-    sdk_version = (
-        sdk_section.get("version", "develop") if isinstance(sdk_section, dict) else "develop"
-    )
-
+    """Configure and build one project/app inside the SDK Docker image."""
     try:
-        sdk_root = resolve_sdk_root(version=sdk_version)
-    except RuntimeError as e:
-        console.print(f"[red]{e}[/red]")
-        raise typer.Exit(code=1) from e
+        project, app_name, config = _parse_extra_args(list(ctx.args))
+        selection = _preliminary_selection(project, app_name, chip)
+    except ManifestError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
 
-    target_chip = _resolve_target_chip(chip, config)
-    build_type = "Release" if release else "Debug"
-    verbose_flag = "--verbose" if verbose else ""
+    sdk_version = selection.project.sdk_version if selection is not None else "develop"
+    try:
+        checkout = resolve_sdk_checkout(version=sdk_version)
+    except RuntimeError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
 
-    result = _build_docker(target_chip, sdk_root, build_type, verbose_flag)
+    options = BuildOptions(
+        selection=SelectionOptions(project=project, app=app_name, explicit_config=config),
+        mode=BuildMode(
+            chip_override=chip,
+            build_type="Release" if release else "Debug",
+            verbose=verbose,
+            clean=clean,
+        ),
+        sdk_version=sdk_version,
+    )
+    sdk = SdkIdentity(
+        root=checkout.path,
+        version=sdk_version,
+        sha=checkout.sha,
+        docker_image=_docker_image(),
+    )
+    try:
+        code = _execute_build(options, sdk)
+    except (ManifestError, ValueError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    raise typer.Exit(code=code)
 
-    raise typer.Exit(code=result.returncode)
+
+def _show_resolved_config(rendered: str, layers: list[Path]) -> None:
+    for source in layers:
+        print(f"# source: {source}")
+    print(rendered, end="")
+
+
+def _open_menuconfig(selection: Selection, chip: str | None, rendered: str) -> int:
+    try:
+        sdk_root = resolve_sdk_root(version=selection.project.sdk_version)
+    except RuntimeError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    target_chip = chip or selection.project.chip
+    dotconfig = saved_config_path(selection)
+    try:
+        cached_values = dotconfig.read_text() if dotconfig.is_file() else rendered
+        dotconfig.parent.mkdir(parents=True, exist_ok=True)
+        dotconfig.write_text(cached_values)
+        return run_menuconfig(sdk_root, target_chip, selection.project_root, dotconfig=dotconfig)
+    except (RuntimeError, OSError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
 
 
 @app.command(name="config", help=t("config_help"))
 def config_cmd(
     chip: str = typer.Option(None, "--chip", help=t("build_chip"), autocompletion=complete_chip),
+    project: str = typer.Option(None, "--project", help="Project name inside a group"),
+    app_name: str = typer.Option(None, "--app", help="Application name inside a project"),
+    config: Path = typer.Option(None, "--config", help="Explicit final .config file"),
+    show: bool = typer.Option(False, "--show", help="Print resolved config with sources"),
 ) -> None:
-    """Open the interactive Kconfig menuconfig TUI for the project ``.config``."""
-    config: dict[str, object] = {}
-    config_path = Path("stmproject.toml")
-    if config_path.exists():
-        config = load_config(config_path)
-
-    sdk_section = config.get("sdk")
-    sdk_version = (
-        sdk_section.get("version", "develop") if isinstance(sdk_section, dict) else "develop"
-    )
-
+    """Open Kconfig menuconfig for the selected app or show resolved config."""
     try:
-        sdk_root = resolve_sdk_root(version=sdk_version)
-    except RuntimeError as e:
-        console.print(f"[red]{e}[/red]")
-        raise typer.Exit(code=1) from e
-
-    target_chip = _resolve_target_chip(chip, config)
-    try:
-        rc = run_menuconfig(sdk_root, target_chip, Path.cwd())
-    except RuntimeError as e:
-        console.print(f"[red]{e}[/red]")
-        raise typer.Exit(code=1) from e
+        selection = select_target(Path.cwd(), project_name=project, app_name=app_name)
+        rendered, layers = merged_config_text(selection, config)
+    except ManifestError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    if show:
+        _show_resolved_config(rendered, layers)
+        raise typer.Exit(code=0)
+    rc = _open_menuconfig(selection, chip, rendered)
     if rc != 0:
         console.print(f"[red]{t('config_failed')}[/red]")
     raise typer.Exit(code=rc)
+
+
+@app.command(name="qemu", help="Build and run the selected app under a QEMU profile")
+def qemu_cmd(
+    project: str = typer.Option(None, "--project", help="Project name inside a group"),
+    app_name: str = typer.Option(None, "--app", help="Application name inside a project"),
+    model: str = typer.Option(None, "--model", "--profile", help="QEMU profile name"),
+    no_build: bool = typer.Option(False, "--no-build", help="Reuse a published QEMU ELF"),
+) -> None:
+    """Build the app for its QEMU profile, publish it and run the scenario."""
+    try:
+        selection = select_target(Path.cwd(), project_name=project, app_name=app_name)
+    except ManifestError as exc:
+        console.print(str(exc), style="red", markup=False)
+        raise typer.Exit(code=3) from exc
+    try:
+        checkout = resolve_sdk_checkout(version=selection.project.sdk_version)
+    except RuntimeError as exc:
+        console.print(str(exc), style="red", markup=False)
+        raise typer.Exit(code=3) from exc
+    options = QemuRunOptions(
+        sdk=QemuSdk(
+            root=checkout.path,
+            version=selection.project.sdk_version,
+            sha=checkout.sha,
+            docker_image=_docker_image(),
+        ),
+        selection=QemuSelection(project=project, app_name=app_name, model=model),
+        no_build=no_build,
+    )
+    try:
+        result = run_qemu(Path.cwd(), options)
+    except (QemuError, ManifestError) as exc:
+        console.print(str(exc), style="red", markup=False)
+        raise typer.Exit(code=3) from exc
+    color = "green" if result.status == "pass" else "red"
+    console.print(f"[{color}]QEMU {result.status}: {result.result_json}[/{color}]")
+    raise typer.Exit(code={"pass": 0, "fail": 1, "timeout": 2}.get(result.status, 3))
 
 
 @app.command(name="test", help=t("test_help"))
@@ -220,67 +342,60 @@ def run_host_tests(
         f"&& cmake --build /workspace/out/host {verbose_flag} "
         "&& ctest --test-dir /workspace/out/host --output-on-failure"
     )
-    docker_cmd: list[str] = [
-        "docker",
-        "run",
-        "--rm",
-        "-v",
-        f"{Path.cwd()}:/workspace",
-        "-v",
-        f"{sdk_root}:/sdk-repo:ro",
-        "-w",
-        "/workspace",
-        _docker_image(),
-        "bash",
-        "-c",
-        cmake_cmd,
-    ]
+    docker_cmd = docker_prefix(Path.cwd(), sdk_root, _docker_image())
+    docker_cmd.extend(["bash", "-c", cmake_cmd])
     console.print(f"[bold green]{t('testing_msg')}[/bold green]")
     result = subprocess.run(docker_cmd, check=False)
     raise typer.Exit(code=result.returncode)
 
 
-@app.command(help=t("flash_help"))
+@app.command(
+    help=t("flash_help"),
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+)
 def flash(
+    ctx: typer.Context,
     tool: str = typer.Option(
         None, "--tool", help=t("flash_tool"), autocompletion=complete_flash_tool
     ),
+    probe: str = typer.Option(None, "--probe", help="Explicit ST-Link probe serial"),
     verify: bool = typer.Option(False, "--verify", help=t("flash_verify")),
     erase: bool = typer.Option(False, "--erase", help=t("flash_erase")),
 ) -> None:
-    """Flash the most recently built ``.bin`` to the connected board."""
-    config: dict[str, object] = {}
-    config_path = Path("stmproject.toml")
-    if config_path.exists():
-        config = load_config(config_path)
-
-    flash_section = config.get("flash")
-    flash_tool = tool or (
-        flash_section.get("tool", "stlink") if isinstance(flash_section, dict) else "stlink"
-    )
-
-    bin_files = list(Path("out").glob("*.bin"))
-    if not bin_files:
-        console.print(f"[red]{t('no_bin')}[/red]")
+    """Flash the selected project/app firmware or the legacy ``out/*.bin``."""
+    try:
+        project, app_name, explicit = _parse_extra_args(list(ctx.args))
+        if explicit is not None:
+            raise ManifestError("--config is not supported by flash")
+    except ManifestError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    plan = flash_plan(Path.cwd(), project, app_name, tool, probe)
+    if not plan.get("ok"):
+        console.print(f"[red]{plan.get('error', 'flash plan failed')}[/red]")
         raise typer.Exit(code=1)
-
-    bin_path = bin_files[0]
-
-    if flash_tool != "stlink":
-        console.print(f"[yellow]{t('not_implemented')}[/yellow]")
-        raise typer.Exit(code=1)
-
-    cmd = ["st-flash"]
-    if erase:
-        subprocess.run(["st-flash", "erase"], check=False)
-    cmd.extend(["--reset", "write", str(bin_path), "0x08000000"])
-    # st-flash always reads back and verifies after a write; it has no --verify
-    # flag, so --verify is implicit for the stlink backend (do not append it).
     if verify:
         console.print(f"[dim]{t('flash_verify_implicit')}[/dim]")
-    console.print(f"[bold green]{t('flashing', name=bin_path.name)}[/bold green]")
-    result = subprocess.run(cmd, check=False)
-    raise typer.Exit(code=result.returncode)
+    console.print(f"[bold green]{t('flashing', name=Path(str(plan['bin'])).name)}[/bold green]")
+    result = flash_execute(plan, True, erase=erase, verify=verify)
+    if not result.get("ok"):
+        console.print(f"[red]{result.get('error', 'flash failed')}[/red]")
+        raise typer.Exit(code=int(result.get("returncode") or 1))
+    raise typer.Exit(code=int(result.get("returncode", 0)))
+
+
+@mcp_app.command("serve")
+def mcp_serve(
+    root: Path = typer.Option(Path.cwd(), "--root", help="Project or group root"),
+    allow_write: bool = typer.Option(False, "--allow-write", help="Enable build/flash tools"),
+) -> None:
+    """Serve MCP over stdio; stdout carries protocol messages only."""
+    try:
+        server = McpServer(root=Path(root), allow_write=allow_write)
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr)
+        raise typer.Exit(code=1) from exc
+    raise typer.Exit(code=server.serve(sys.stdin, sys.stdout))
 
 
 @sdk_app.command("update", help=t("sdk_update_help"))

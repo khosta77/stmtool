@@ -159,6 +159,16 @@ _STRINGS: dict[str, dict[str, str]] = {
         "en": "Error: template '{name}' not found. Available: {available}",
         "ru": "Ошибка: шаблон '{name}' не найден. Доступные: {available}",
     },
+    "template_family_unavailable": {
+        "en": (
+            "Error: template '{name}' is not available for family '{family}' "
+            "(available: {available}; found only for: {other})"
+        ),
+        "ru": (
+            "Ошибка: шаблон '{name}' недоступен для семейства '{family}' "
+            "(доступные: {available}; найден только для: {other})"
+        ),
+    },
     "invalid_chip": {
         "en": "Error: invalid chip format '{chip}'",
         "ru": "Ошибка: неверный формат чипа '{chip}'",
@@ -176,16 +186,12 @@ _STRINGS: dict[str, dict[str, str]] = {
         "ru": "Очистка директории сборки...",
     },
     "create_claude_help": {
-        "en": "Also generate a CLAUDE.md tailored to the template",
-        "ru": "Сгенерировать CLAUDE.md, адаптированный под шаблон",
+        "en": "Compatibility flag; AGENTS.md and the CLAUDE.md import are always generated",
+        "ru": "Флаг совместимости; AGENTS.md и импорт в CLAUDE.md создаются всегда",
     },
     "create_claude_added": {
-        "en": "CLAUDE.md generated from the template",
-        "ru": "CLAUDE.md создан из шаблона",
-    },
-    "create_claude_missing": {
-        "en": "Warning: template '{template}' has no CLAUDE.md.template — skipping",
-        "ru": "Предупреждение: у шаблона '{template}' нет CLAUDE.md.template — пропускаем",
+        "en": "AGENTS.md and CLAUDE.md generated",
+        "ru": "AGENTS.md и CLAUDE.md созданы",
     },
     "sdk_help": {
         "en": "Manage the cached SDK",

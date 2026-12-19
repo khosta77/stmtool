@@ -31,6 +31,115 @@ def test_project_templates_empty_exits_nonzero(stmsdk_env: Path) -> None:
     assert result.exit_code != 0
 
 
+def test_project_create_generates_agents_and_claude_by_default(
+    tmp_template_dir: Path,
+    stmsdk_env: Path,
+    project_workdir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_template_dir / "AGENTS.md.template").write_text("# @PROJECT_NAME@\n")
+    monkeypatch.setattr("stmtool.project.subprocess.run", lambda *a, **kw: None)
+    result = runner.invoke(
+        app,
+        ["project", "create", "demo", "--chip", "STM32F407VG", "--template", "blink"],
+    )
+    assert result.exit_code == 0
+    out = project_workdir / "demo"
+    assert (out / "AGENTS.md").read_text() == "# demo\n"
+    assert (out / "CLAUDE.md").read_text() == "@AGENTS.md\n"
+
+
+def test_project_create_with_claude_matches_default(
+    tmp_template_dir: Path,
+    stmsdk_env: Path,
+    project_workdir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_template_dir / "CLAUDE.md.template").write_text("# @PROJECT_NAME@\n")
+    monkeypatch.setattr("stmtool.project.subprocess.run", lambda *a, **kw: None)
+    default = runner.invoke(
+        app,
+        ["project", "create", "default-demo", "--chip", "STM32F407VG", "--template", "blink"],
+    )
+    flagged = runner.invoke(
+        app,
+        [
+            "project",
+            "create",
+            "flagged-demo",
+            "--chip",
+            "STM32F407VG",
+            "--template",
+            "blink",
+            "--with-claude",
+        ],
+    )
+    assert default.exit_code == 0
+    assert flagged.exit_code == 0
+    assert (project_workdir / "default-demo" / "AGENTS.md").read_text() == "# default-demo\n"
+    assert (project_workdir / "flagged-demo" / "AGENTS.md").read_text() == "# flagged-demo\n"
+    assert (project_workdir / "default-demo" / "CLAUDE.md").read_text() == "@AGENTS.md\n"
+    assert (project_workdir / "flagged-demo" / "CLAUDE.md").read_text() == "@AGENTS.md\n"
+
+
+def test_project_create_help_mentions_agents_default() -> None:
+    result = runner.invoke(app, ["project", "create", "--help"])
+    assert result.exit_code == 0
+    assert "AGENTS.md" in result.stdout
+    assert "--with-claude" in result.stdout
+
+
+def test_project_templates_lists_all_four_family_entries(family_sdk_env: Path) -> None:
+    result = runner.invoke(app, ["project", "templates"])
+    assert result.exit_code == 0
+    assert "stm32f4" in result.stdout
+    assert "stm32g0" in result.stdout
+    assert "blink-rtos" in result.stdout
+    assert "unit-test-demo" in result.stdout
+
+
+@pytest.mark.parametrize("flag", [False, True])
+@pytest.mark.parametrize(
+    ("chip", "top", "dirname"),
+    [("STM32F407VG", "f4", "blink"), ("STM32G0B1CC", "g0", "blink")],
+)
+def test_project_create_selects_family_template(
+    family_sdk_env: Path,
+    project_workdir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flag: bool,
+    chip: str,
+    top: str,
+    dirname: str,
+) -> None:
+    monkeypatch.setattr("stmtool.project.subprocess.run", lambda *a, **kw: None)
+    args = ["project", "create", "demo", "--chip", chip]
+    if flag:
+        args.extend(["--template", "blink"])
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.stdout
+    out = project_workdir / "demo"
+    assert f"template {top}/{dirname}" in (out / "src" / "main.cpp").read_text()
+    assert f"Template {top}/{dirname} for {chip}." in (out / "AGENTS.md").read_text()
+    assert (out / "CLAUDE.md").read_text() == "@AGENTS.md\n"
+
+
+def test_project_create_rejects_template_from_other_family(
+    family_sdk_env: Path,
+    project_workdir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("stmtool.project.subprocess.run", lambda *a, **kw: None)
+    result = runner.invoke(
+        app,
+        ["project", "create", "demo", "--chip", "STM32G0B1CC", "--template", "blink-rtos"],
+    )
+    assert result.exit_code == 1
+    assert "blink-rtos" in result.stdout
+    assert "stm32g0" in result.stdout
+    assert not (project_workdir / "demo").exists()
+
+
 def test_doctor_handles_missing_tools() -> None:
     with patch("stmtool.cli.subprocess.run", side_effect=FileNotFoundError):
         result = runner.invoke(app, ["doctor"])
@@ -155,11 +264,14 @@ def test_build_without_chip_exits_nonzero(
     project_workdir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from stmtool.project import SdkCheckout
+
+    sdk = project_workdir / "fake-sdk"
+    sdk.mkdir()
     monkeypatch.setattr(
-        "stmtool.cli.resolve_sdk_root",
-        lambda **_: project_workdir / "fake-sdk",
+        "stmtool.cli.resolve_sdk_checkout",
+        lambda **_: SdkCheckout(path=sdk, sha=None, source="STMSDK_PATH"),
     )
-    (project_workdir / "fake-sdk").mkdir()
     result = runner.invoke(app, ["build"])
     assert result.exit_code != 0
 
@@ -168,11 +280,14 @@ def test_build_runs_in_docker(
     project_workdir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from stmtool.project import SdkCheckout
+
+    sdk = project_workdir / "fake-sdk"
+    sdk.mkdir()
     monkeypatch.setattr(
-        "stmtool.cli.resolve_sdk_root",
-        lambda **_: project_workdir / "fake-sdk",
+        "stmtool.cli.resolve_sdk_checkout",
+        lambda **_: SdkCheckout(path=sdk, sha=None, source="STMSDK_PATH"),
     )
-    (project_workdir / "fake-sdk").mkdir()
     captured: list[list[str]] = []
 
     def fake_run(cmd: Any, **_kwargs: Any) -> Any:
@@ -189,7 +304,7 @@ def test_build_runs_in_docker(
     assert captured, "docker was never invoked"
     docker_cmd = captured[-1]
     assert docker_cmd[0] == "docker"
-    assert "cmake" in docker_cmd[-1]
+    assert "cmake" in " ".join(docker_cmd)
 
 
 def test_build_honours_docker_image_env(
@@ -197,11 +312,14 @@ def test_build_honours_docker_image_env(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("STMTOOL_DOCKER_IMAGE", "stm32-sdk-build:ci")
+    from stmtool.project import SdkCheckout
+
+    sdk = project_workdir / "fake-sdk"
+    sdk.mkdir()
     monkeypatch.setattr(
-        "stmtool.cli.resolve_sdk_root",
-        lambda **_: project_workdir / "fake-sdk",
+        "stmtool.cli.resolve_sdk_checkout",
+        lambda **_: SdkCheckout(path=sdk, sha=None, source="STMSDK_PATH"),
     )
-    (project_workdir / "fake-sdk").mkdir()
     captured: list[list[str]] = []
 
     def fake_run(cmd: Any, **_kwargs: Any) -> Any:
@@ -270,10 +388,12 @@ def test_flash_stlink_invokes_st_flash(
 
         return _R()
 
-    monkeypatch.setattr("stmtool.cli.subprocess.run", fake_run)
-    result = runner.invoke(app, ["flash", "--tool", "stlink"])
+    monkeypatch.setattr("stmtool.service.subprocess.run", fake_run)
+    result = runner.invoke(app, ["flash", "--tool", "stlink", "--probe", "ABC123"])
     assert result.exit_code == 0
     assert any(c[0] == "st-flash" for c in calls)
+    missing_probe = runner.invoke(app, ["flash", "--tool", "stlink"])
+    assert missing_probe.exit_code == 1
 
 
 def test_completion_prints_script(monkeypatch: pytest.MonkeyPatch) -> None:

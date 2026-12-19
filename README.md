@@ -40,18 +40,18 @@ image). `stmtool doctor` verifies the environment.
 stmtool project create my-blink --chip STM32F407VG
 cd my-blink
 stmtool build          # builds in the SDK Docker image; artifacts in out/
-stmtool flash
+stmtool flash --probe <stlink-serial>
 ```
 
 ## Commands
 
 | Command | Description |
 |---------|-------------|
-| `stmtool project create <name> --chip <chip> [--template <tpl>] [--with-claude]` | Create a new project from a template |
+| `stmtool project create <name> --chip <chip> [--template <tpl>] [--with-claude]` | Create a new project from a template (always writes `AGENTS.md` and `CLAUDE.md` importing it; `--with-claude` is kept as a compatible no-op) |
 | `stmtool project templates` | List available templates |
 | `stmtool build [--release] [--clean] [--chip <chip>] [--verbose]` | Build the current project in Docker (artifacts in `out/`) |
 | `stmtool test [--verbose]` | Build and run the SDK host unit tests in Docker |
-| `stmtool flash [--tool <tool>] [--erase]` | Flash firmware onto the connected board |
+| `stmtool flash [--tool <tool>] --probe <serial> [--erase]` | Flash firmware onto the connected board (explicit probe required) |
 | `stmtool sdk update [--version <tag>]` | Update the cached SDK to a tag or `develop` |
 | `stmtool sdk list-versions` | List available SDK versions (git tags) |
 | `stmtool sdk path` | Print the resolved SDK root path |

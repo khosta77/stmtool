@@ -9,6 +9,7 @@ import pytest
 
 from stmtool.project import (
     _is_sdk_root,
+    chip_family,
     create_project,
     discover_template,
     list_templates,
@@ -32,6 +33,7 @@ def test_list_templates_reads_metadata(tmp_template_dir: Path) -> None:
         "name": "blink",
         "description": "LED blink demo",
         "category": "bare-metal",
+        "family": "*",
     }
 
 
@@ -118,18 +120,27 @@ def test_create_project_refuses_existing_dir(
         create_project("demo", "STM32F407VG", "blink")
 
 
-def test_create_project_with_claude_skipped_when_template_missing(
+def test_create_project_defaults_generate_agents_and_claude_import(
     tmp_template_dir: Path,
     stmsdk_env: Path,
     project_workdir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    (tmp_template_dir / "AGENTS.md.template").write_text(
+        "# @PROJECT_NAME@ for @STM32_CHIP@ on @SDK_VERSION@\n"
+    )
     _silence_git(monkeypatch)
-    out = create_project("demo", "STM32F407VG", "blink", with_claude=True)
-    assert not (out / "CLAUDE.md").exists()
+    out = create_project("demo", "STM32F407VG", "blink", sdk_version="0.2.4")
+    agents = out / "AGENTS.md"
+    claude = out / "CLAUDE.md"
+    assert agents.exists()
+    assert agents.read_text() == "# demo for STM32F407VG on 0.2.4\n"
+    assert claude.read_text() == "@AGENTS.md\n"
+    assert not (out / "AGENTS.md.template").exists()
+    assert not (out / "CLAUDE.md.template").exists()
 
 
-def test_create_project_with_claude_emits_file(
+def test_create_project_reads_legacy_claude_template_as_agents(
     tmp_template_dir: Path,
     stmsdk_env: Path,
     project_workdir: Path,
@@ -137,10 +148,63 @@ def test_create_project_with_claude_emits_file(
 ) -> None:
     (tmp_template_dir / "CLAUDE.md.template").write_text("# @PROJECT_NAME@ for @STM32_CHIP@\n")
     _silence_git(monkeypatch)
-    out = create_project("demo", "STM32F407VG", "blink", with_claude=True)
-    claude = out / "CLAUDE.md"
-    assert claude.exists()
-    assert "demo for STM32F407VG" in claude.read_text()
+    out = create_project("demo", "STM32F407VG", "blink")
+    assert (out / "AGENTS.md").read_text() == "# demo for STM32F407VG\n"
+    assert (out / "CLAUDE.md").read_text() == "@AGENTS.md\n"
+    assert "demo for STM32F407VG" not in (out / "CLAUDE.md").read_text()
+
+
+def test_create_project_without_instruction_template_writes_short_agents(
+    tmp_template_dir: Path,
+    stmsdk_env: Path,
+    project_workdir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _silence_git(monkeypatch)
+    out = create_project("demo", "STM32F407VG", "blink")
+    agents = (out / "AGENTS.md").read_text()
+    assert "# demo" in agents
+    assert "STM32F407VG" in agents
+    assert "stmtool build" in agents
+    assert "stmtool test" in agents
+    assert (out / "CLAUDE.md").read_text() == "@AGENTS.md\n"
+
+
+def test_create_project_prefers_agents_template_over_claude_template(
+    tmp_template_dir: Path,
+    stmsdk_env: Path,
+    project_workdir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_template_dir / "AGENTS.md.template").write_text("# agents for @PROJECT_NAME@\n")
+    (tmp_template_dir / "CLAUDE.md.template").write_text("# claude for @PROJECT_NAME@\n")
+    _silence_git(monkeypatch)
+    out = create_project("demo", "STM32F407VG", "blink")
+    agents = (out / "AGENTS.md").read_text()
+    assert agents == "# agents for demo\n"
+    assert "claude" not in agents
+    assert (out / "CLAUDE.md").read_text() == "@AGENTS.md\n"
+
+
+def test_create_project_with_claude_matches_default(
+    tmp_template_dir: Path,
+    stmsdk_env: Path,
+    project_workdir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_template_dir / "AGENTS.md.template").write_text("# @PROJECT_NAME@\n")
+    _silence_git(monkeypatch)
+    first = project_workdir / "first"
+    second = project_workdir / "second"
+    first.mkdir()
+    second.mkdir()
+    monkeypatch.chdir(first)
+    default = create_project("demo", "STM32F407VG", "blink")
+    monkeypatch.chdir(second)
+    flagged = create_project("demo", "STM32F407VG", "blink", with_claude=True)
+    assert (default / "CLAUDE.md").read_text() == "@AGENTS.md\n"
+    assert (flagged / "CLAUDE.md").read_text() == (default / "CLAUDE.md").read_text()
+    assert (flagged / "AGENTS.md").read_text() == (default / "AGENTS.md").read_text()
 
 
 def test_create_project_writes_dotconfig_from_defconfig(
@@ -199,3 +263,76 @@ def test_create_project_wildcard_family_accepts_any_chip(
     )
     out = create_project("demo", "STM32G070RB", "blink")
     assert out.is_dir()
+
+
+def test_list_templates_reports_families(family_sdk_env: Path) -> None:
+    items = list_templates(family_sdk_env)
+    assert [(item["family"], item["name"]) for item in items] == [
+        ("stm32f4", "blink"),
+        ("stm32f4", "blink-rtos"),
+        ("stm32f4", "unit-test-demo"),
+        ("stm32g0", "blink"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("chip", "top", "dirname"),
+    [
+        ("STM32F407VG", "f4", "blink"),
+        ("STM32G0B1CC", "g0", "blink"),
+    ],
+)
+def test_create_project_resolves_blink_by_chip_family(
+    family_sdk_env: Path,
+    project_workdir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    chip: str,
+    top: str,
+    dirname: str,
+) -> None:
+    _silence_git(monkeypatch)
+    out = create_project("demo", chip, "blink")
+    cmake = (out / "CMakeLists.txt").read_text()
+    assert f"# family {chip_family(chip)}" in cmake
+    main = (out / "src" / "main.cpp").read_text()
+    assert f"template {top}/{dirname}" in main
+    agents = (out / "AGENTS.md").read_text()
+    assert f"Template {top}/{dirname} for {chip}." in agents
+
+
+def test_discover_template_rejects_name_from_other_family(family_sdk_env: Path) -> None:
+    with pytest.raises(RuntimeError, match="stm32g0"):
+        discover_template(family_sdk_env, "blink-rtos", "stm32g0")
+    with pytest.raises(RuntimeError, match="blink-rtos"):
+        create_project("demo", "STM32G0B1CC", "blink-rtos")
+
+
+def test_create_project_resolves_blink_rtos_for_f4(
+    family_sdk_env: Path,
+    project_workdir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _silence_git(monkeypatch)
+    out = create_project("rtos-demo", "STM32F407VG", "blink-rtos")
+    assert "template f4/blink-rtos" in (out / "src" / "main.cpp").read_text()
+    assert "CONFIG_STM32_USE_FREERTOS=y" in (out / ".config").read_text()
+
+
+def test_old_sdk_template_names_still_resolve(
+    tmp_template_dir: Path,
+    stmsdk_env: Path,
+    project_workdir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    legacy = tmp_template_dir.parents[1] / "freertos" / "blink"
+    legacy.mkdir(parents=True)
+    (legacy / "template.toml").write_text(
+        '[template]\nname = "freertos-blink"\ndescription = "rtos"\n'
+        'category = "freertos"\nfamilies = ["*"]\n'
+    )
+    (legacy / "main.cpp").write_text("int main() { return 0; }\n")
+    _silence_git(monkeypatch)
+    out = create_project("legacy-rtos", "STM32F407VG", "freertos-blink")
+    assert out.is_dir()
+    assert discover_template(stmsdk_env, "blink") == tmp_template_dir
+    assert discover_template(stmsdk_env, "freertos-blink") == legacy
