@@ -267,6 +267,29 @@ def test_app_manifest_depends_and_config_layers(tmp_path: Path) -> None:
     assert "CONFIG_SHARED=base" in app_text
 
 
+def test_top_layer_not_set_disables_lower_symbol(tmp_path: Path) -> None:
+    _write(
+        tmp_path / "stmproject.toml",
+        '[project]\napps = ["app", "factory"]\ndefault_app = "app"\n'
+        '[target]\nchip = "STM32F407VG"\n',
+    )
+    _write(tmp_path / ".config", "CONFIG_STM32_USE_DRIVERS=y\nCONFIG_STM32_USE_SENSORS=y\n")
+    _write(tmp_path / "app" / "app" / "main.cpp", "int main() {}\n")
+    _write(tmp_path / "app" / "factory" / "main.cpp", "int main() {}\n")
+    _write(
+        tmp_path / "app" / "factory" / "config.fragment",
+        "# CONFIG_STM32_USE_SENSORS is not set\n",
+    )
+    selection = select_target(tmp_path, app_name="factory")
+    from stmtool.config import parse_dotconfig_text
+
+    text, _ = merged_config_text(selection)
+    assert "# CONFIG_STM32_USE_SENSORS is not set" in text
+    assert "CONFIG_STM32_USE_SENSORS=y" not in text
+    assert "CONFIG_STM32_USE_DRIVERS=y" in text
+    assert parse_dotconfig_text(text)["CONFIG_STM32_USE_SENSORS"] == "n"
+
+
 def test_explicit_config_overrides_fragment_and_missing_fails(tmp_path: Path) -> None:
     _write(
         tmp_path / "stmproject.toml",

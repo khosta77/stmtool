@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -464,11 +465,18 @@ def select_target(
     )
 
 
+_NOT_SET_RE = re.compile(r"^#\s*(CONFIG_[A-Za-z0-9_]+)\s+is not set\s*$")
+
+
 def parse_dotconfig_text(text: str) -> dict[str, str]:
-    """Parse ``KEY=value`` assignments, keeping the last occurrence."""
+    """Parse Kconfig assignments, including ``# CONFIG_X is not set`` as ``n``."""
     values: dict[str, str] = {}
     for raw_line in text.splitlines():
         line = raw_line.strip()
+        disabled = _NOT_SET_RE.match(line)
+        if disabled:
+            values[disabled.group(1)] = "n"
+            continue
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, value = line.split("=", 1)
@@ -512,7 +520,10 @@ def merged_config_text(
     for layer in layers:
         for key, value in parse_dotconfig_text(layer.read_text()).items():
             merged[key] = value
-    rendered = "".join(f"{key}={value}\n" for key, value in merged.items())
+    rendered = "".join(
+        f"# {key} is not set\n" if value == "n" else f"{key}={value}\n"
+        for key, value in merged.items()
+    )
     return rendered, layers
 
 

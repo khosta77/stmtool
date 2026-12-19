@@ -120,6 +120,10 @@ def test_resolve_checkout_pins_distinct_snapshots(
     assert old.path.parent == snapshots
     assert "one" in (old.path / "sdk" / "Kconfig").read_text()
     assert "two" in (new.path / "sdk" / "Kconfig").read_text()
+    assert project_module.sdk_revision(old.path) == old.sha
+    assert project_module.sdk_revision(new.path) == new.sha
+    assert old.sha != project_module.sdk_revision(repo)
+    assert new.sha == project_module.sdk_revision(repo)
     again = project_module.resolve_sdk_checkout("0.2.0")
     assert again.path == new.path
     assert project_module.sdk_revision(new.path) == new.sha
@@ -145,11 +149,13 @@ def test_resolve_checkout_prefers_stmsdk_path(
     repo = tmp_path / "local-sdk"
     _git_repo(repo)
     monkeypatch.setenv("STMSDK_PATH", str(repo))
+    head = project_module.sdk_revision(repo)
     checkout = project_module.resolve_sdk_checkout("0.1.0")
     assert checkout.path == repo
     assert checkout.source == "STMSDK_PATH"
     assert checkout.sha is not None
-    assert checkout.sha != project_module.sdk_revision(repo)
+    assert checkout.sha == head
+    assert project_module.sdk_revision(repo) == head
     with pytest.raises(RuntimeError, match="missing"):
         project_module.resolve_sdk_checkout("missing")
 

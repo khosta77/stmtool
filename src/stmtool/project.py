@@ -169,7 +169,7 @@ def _snapshot_root() -> Path:
 def _snapshot_for(cache: Path, sha: str) -> Path:
     snapshots = _snapshot_root()
     target = snapshots / sha
-    if _is_sdk_root(target):
+    if _is_sdk_root(target) and sdk_revision(target) == sha:
         return target
     snapshots.mkdir(parents=True, exist_ok=True)
     if target.exists():
@@ -179,28 +179,44 @@ def _snapshot_for(cache: Path, sha: str) -> Path:
         raise RuntimeError(f"failed to create SDK snapshot {sha}: {result.stderr.strip()}")
     if not _is_sdk_root(target):
         raise RuntimeError(f"SDK snapshot {sha} is incomplete: {target}")
+    actual = sdk_revision(target)
+    if actual != sha:
+        raise RuntimeError(f"SDK snapshot {target} is at {actual}, expected {sha}")
     return target
 
 
+def _local_checkout(path: Path, version: str, source: str) -> SdkCheckout:
+    if version != "develop":
+        _resolve_local_ref(path, version)
+    actual = sdk_revision(path)
+    if actual is None:
+        if version != "develop":
+            raise RuntimeError(
+                f"SDK ref '{version}' cannot be resolved: {path} is not a git repository"
+            )
+        return SdkCheckout(path=path, sha=None, source=source)
+    return SdkCheckout(path=path, sha=actual, source=source)
+
+
 def resolve_sdk_checkout(version: str = "develop") -> SdkCheckout:
-    """Resolve ``version`` to an immutable checkout.
+    """Resolve ``version`` to a checkout whose ``sha`` matches its working tree.
 
     Priority: ``STMSDK_PATH`` (local checkout, kept as-is) wins over the
     cached SDK clone; a cache hit is pinned by SHA into a per-SHA snapshot
     directory so concurrent builds of different refs never share a checkout.
+    Local checkouts are never switched: their actual ``HEAD`` is returned as
+    ``sha`` so manifests record the revision that was really compiled.
     """
     env_path = os.environ.get("STMSDK_PATH")
     if env_path:
         p = Path(env_path)
         if _is_sdk_root(p):
-            sha = _resolve_local_ref(p, version)
-            return SdkCheckout(path=p, sha=sha, source="STMSDK_PATH")
+            return _local_checkout(p, version, "STMSDK_PATH")
 
     current = Path(__file__).resolve()
     for parent in current.parents:
         if _is_sdk_root(parent):
-            sha = _resolve_local_ref(parent, version)
-            return SdkCheckout(path=parent, sha=sha, source="ancestor")
+            return _local_checkout(parent, version, "ancestor")
 
     cache = _SDK_CACHE_DIR
     if not _is_sdk_root(cache):
