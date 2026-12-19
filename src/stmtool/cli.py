@@ -12,13 +12,7 @@ from rich.table import Table
 
 from stmtool import __version__
 from stmtool import sdk as sdk_module
-from stmtool.artifacts import (
-    ArtifactError,
-    SdkIdentity,
-    docker_prefix,
-    resolve_flash_image,
-    resolve_legacy_bin,
-)
+from stmtool.artifacts import SdkIdentity, docker_prefix
 from stmtool.builder import (
     BuildMode,
     BuildOptions,
@@ -35,7 +29,6 @@ from stmtool.completions import (
 from stmtool.config import (
     ManifestError,
     Selection,
-    load_config,
     merged_config_text,
     saved_config_path,
     select_target,
@@ -46,11 +39,12 @@ from stmtool.mcp import McpServer
 from stmtool.project import (
     create_project,
     list_templates,
+    resolve_sdk_checkout,
     resolve_sdk_root,
-    sdk_revision,
     validate_chip_supported,
 )
 from stmtool.qemu import QemuError, QemuRunOptions, QemuSdk, QemuSelection, run_qemu
+from stmtool.service import flash_execute, flash_plan
 
 app = typer.Typer(name="stmtool", help=t("app_help"), no_args_is_help=True)
 project_app = typer.Typer(help=t("project_help"))
@@ -183,13 +177,7 @@ def _print_plan_header(plan: BuildPlan) -> None:
     console.print(f"[bold green]{msg}[/bold green]")
 
 
-def _execute_build(options: BuildOptions, sdk_root: Path) -> int:
-    sdk = SdkIdentity(
-        root=sdk_root,
-        version=options.sdk_version,
-        sha=sdk_revision(sdk_root),
-        docker_image=_docker_image(),
-    )
+def _execute_build(options: BuildOptions, sdk: SdkIdentity) -> int:
     plan = plan_build(Path.cwd(), options, sdk)
     if options.mode.verbose:
         for source in plan.config_sources:
@@ -222,7 +210,7 @@ def build(
 
     sdk_version = selection.project.sdk_version if selection is not None else "develop"
     try:
-        sdk_root = resolve_sdk_root(version=sdk_version)
+        checkout = resolve_sdk_checkout(version=sdk_version)
     except RuntimeError as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1) from exc
@@ -237,8 +225,14 @@ def build(
         ),
         sdk_version=sdk_version,
     )
+    sdk = SdkIdentity(
+        root=checkout.path,
+        version=sdk_version,
+        sha=checkout.sha,
+        docker_image=_docker_image(),
+    )
     try:
-        code = _execute_build(options, sdk_root)
+        code = _execute_build(options, sdk)
     except (ManifestError, ValueError) as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1) from exc
@@ -307,15 +301,15 @@ def qemu_cmd(
         console.print(str(exc), style="red", markup=False)
         raise typer.Exit(code=3) from exc
     try:
-        sdk_root = resolve_sdk_root(version=selection.project.sdk_version)
+        checkout = resolve_sdk_checkout(version=selection.project.sdk_version)
     except RuntimeError as exc:
         console.print(str(exc), style="red", markup=False)
         raise typer.Exit(code=3) from exc
     options = QemuRunOptions(
         sdk=QemuSdk(
-            root=sdk_root,
+            root=checkout.path,
             version=selection.project.sdk_version,
-            sha=sdk_revision(sdk_root),
+            sha=checkout.sha,
             docker_image=_docker_image(),
         ),
         selection=QemuSelection(project=project, app_name=app_name, model=model),
@@ -355,62 +349,39 @@ def run_host_tests(
     raise typer.Exit(code=result.returncode)
 
 
-@app.command(help=t("flash_help"))
+@app.command(
+    help=t("flash_help"),
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+)
 def flash(
+    ctx: typer.Context,
     tool: str = typer.Option(
         None, "--tool", help=t("flash_tool"), autocompletion=complete_flash_tool
     ),
+    probe: str = typer.Option(None, "--probe", help="Explicit ST-Link probe serial"),
     verify: bool = typer.Option(False, "--verify", help=t("flash_verify")),
     erase: bool = typer.Option(False, "--erase", help=t("flash_erase")),
-    project: str = typer.Option(None, "--project", help="Project name inside a group"),
-    app_name: str = typer.Option(None, "--app", help="Application name inside a project"),
 ) -> None:
     """Flash the selected project/app firmware or the legacy ``out/*.bin``."""
-    config: dict[str, object] = {}
-    config_path = Path("stmproject.toml")
-    if config_path.exists():
-        config = load_config(config_path)
-
     try:
-        selection = select_target(Path.cwd(), project_name=project, app_name=app_name)
+        project, app_name, explicit = _parse_extra_args(list(ctx.args))
+        if explicit is not None:
+            raise ManifestError("--config is not supported by flash")
     except ManifestError as exc:
-        if project is not None or app_name is not None:
-            console.print(f"[red]{exc}[/red]")
-            raise typer.Exit(code=1) from exc
-        selection = None
-
-    if selection is None or selection.legacy:
-        flash_section = config.get("flash")
-        configured_tool = (
-            flash_section.get("tool", "stlink") if isinstance(flash_section, dict) else "stlink"
-        )
-        flash_tool = tool or configured_tool
-        try:
-            image = resolve_legacy_bin(Path.cwd())
-        except ArtifactError as exc:
-            console.print(f"[red]{exc}[/red]")
-            raise typer.Exit(code=1) from exc
-    else:
-        flash_tool = tool or selection.project.flash_tool
-        try:
-            image = resolve_flash_image(selection.root, selection)
-        except ArtifactError as exc:
-            console.print(f"[red]{exc}[/red]")
-            raise typer.Exit(code=1) from exc
-
-    if flash_tool != "stlink":
-        console.print(f"[yellow]{t('not_implemented')}[/yellow]")
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    plan = flash_plan(Path.cwd(), project, app_name, tool, probe)
+    if not plan.get("ok"):
+        console.print(f"[red]{plan.get('error', 'flash plan failed')}[/red]")
         raise typer.Exit(code=1)
-
-    cmd = ["st-flash"]
-    if erase:
-        subprocess.run(["st-flash", "erase"], check=False)
-    cmd.extend(["--reset", "write", str(image.bin_path), image.address])
     if verify:
         console.print(f"[dim]{t('flash_verify_implicit')}[/dim]")
-    console.print(f"[bold green]{t('flashing', name=image.bin_path.name)}[/bold green]")
-    result = subprocess.run(cmd, check=False)
-    raise typer.Exit(code=result.returncode)
+    console.print(f"[bold green]{t('flashing', name=Path(str(plan['bin'])).name)}[/bold green]")
+    result = flash_execute(plan, True, erase=erase, verify=verify)
+    if not result.get("ok"):
+        console.print(f"[red]{result.get('error', 'flash failed')}[/red]")
+        raise typer.Exit(code=int(result.get("returncode") or 1))
+    raise typer.Exit(code=int(result.get("returncode", 0)))
 
 
 @mcp_app.command("serve")

@@ -264,11 +264,14 @@ def test_build_without_chip_exits_nonzero(
     project_workdir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from stmtool.project import SdkCheckout
+
+    sdk = project_workdir / "fake-sdk"
+    sdk.mkdir()
     monkeypatch.setattr(
-        "stmtool.cli.resolve_sdk_root",
-        lambda **_: project_workdir / "fake-sdk",
+        "stmtool.cli.resolve_sdk_checkout",
+        lambda **_: SdkCheckout(path=sdk, sha=None, source="STMSDK_PATH"),
     )
-    (project_workdir / "fake-sdk").mkdir()
     result = runner.invoke(app, ["build"])
     assert result.exit_code != 0
 
@@ -277,11 +280,14 @@ def test_build_runs_in_docker(
     project_workdir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from stmtool.project import SdkCheckout
+
+    sdk = project_workdir / "fake-sdk"
+    sdk.mkdir()
     monkeypatch.setattr(
-        "stmtool.cli.resolve_sdk_root",
-        lambda **_: project_workdir / "fake-sdk",
+        "stmtool.cli.resolve_sdk_checkout",
+        lambda **_: SdkCheckout(path=sdk, sha=None, source="STMSDK_PATH"),
     )
-    (project_workdir / "fake-sdk").mkdir()
     captured: list[list[str]] = []
 
     def fake_run(cmd: Any, **_kwargs: Any) -> Any:
@@ -298,7 +304,7 @@ def test_build_runs_in_docker(
     assert captured, "docker was never invoked"
     docker_cmd = captured[-1]
     assert docker_cmd[0] == "docker"
-    assert "cmake" in docker_cmd[-1]
+    assert "cmake" in " ".join(docker_cmd)
 
 
 def test_build_honours_docker_image_env(
@@ -306,11 +312,14 @@ def test_build_honours_docker_image_env(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("STMTOOL_DOCKER_IMAGE", "stm32-sdk-build:ci")
+    from stmtool.project import SdkCheckout
+
+    sdk = project_workdir / "fake-sdk"
+    sdk.mkdir()
     monkeypatch.setattr(
-        "stmtool.cli.resolve_sdk_root",
-        lambda **_: project_workdir / "fake-sdk",
+        "stmtool.cli.resolve_sdk_checkout",
+        lambda **_: SdkCheckout(path=sdk, sha=None, source="STMSDK_PATH"),
     )
-    (project_workdir / "fake-sdk").mkdir()
     captured: list[list[str]] = []
 
     def fake_run(cmd: Any, **_kwargs: Any) -> Any:
@@ -379,10 +388,12 @@ def test_flash_stlink_invokes_st_flash(
 
         return _R()
 
-    monkeypatch.setattr("stmtool.cli.subprocess.run", fake_run)
-    result = runner.invoke(app, ["flash", "--tool", "stlink"])
+    monkeypatch.setattr("stmtool.service.subprocess.run", fake_run)
+    result = runner.invoke(app, ["flash", "--tool", "stlink", "--probe", "ABC123"])
     assert result.exit_code == 0
     assert any(c[0] == "st-flash" for c in calls)
+    missing_probe = runner.invoke(app, ["flash", "--tool", "stlink"])
+    assert missing_probe.exit_code == 1
 
 
 def test_completion_prints_script(monkeypatch: pytest.MonkeyPatch) -> None:

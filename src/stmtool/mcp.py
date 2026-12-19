@@ -8,7 +8,7 @@ from typing import Any, TextIO
 
 from stmtool import service
 from stmtool.config import ManifestError
-from stmtool.project import resolve_sdk_root
+from stmtool.project import resolve_sdk_checkout
 from stmtool.service import BuildRequest
 
 TOOLS: list[dict[str, Any]] = [
@@ -66,7 +66,9 @@ TOOLS: list[dict[str, Any]] = [
                 "project": {"type": "string"},
                 "app": {"type": "string"},
                 "tool": {"type": "string"},
+                "probe": {"type": "string"},
             },
+            "required": ["probe"],
         },
     },
     {
@@ -78,9 +80,10 @@ TOOLS: list[dict[str, Any]] = [
                 "project": {"type": "string"},
                 "app": {"type": "string"},
                 "tool": {"type": "string"},
+                "probe": {"type": "string"},
                 "confirm": {"type": "boolean"},
             },
-            "required": ["confirm"],
+            "required": ["probe", "confirm"],
         },
     },
 ]
@@ -97,13 +100,18 @@ class McpServer:
         allow_write: bool = False,
     ) -> None:
         self.root = root.resolve()
-        self.sdk_root = sdk_root or resolve_sdk_root()
+        self.sdk_root = sdk_root
         self.context = service.ServiceContext(
             root=self.root,
-            sdk_root=self.sdk_root,
+            sdk_root=sdk_root,
             docker_image=docker_image,
             allow_write=allow_write,
         )
+
+    def _default_sdk_root(self) -> Path:
+        if self.sdk_root is not None:
+            return self.sdk_root
+        return resolve_sdk_checkout().path
 
     def _cwd(self, params: dict[str, Any]) -> Path:
         raw = params.get("cwd")
@@ -116,19 +124,24 @@ class McpServer:
         return resolved
 
     def _tool_boards(self, _params: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
-        return True, service.list_boards(self.sdk_root)
+        return True, service.list_boards(self._default_sdk_root())
 
     def _tool_projects(self, _params: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
         return True, service.list_projects(self.root)
 
     def _tool_doctor(self, _params: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
-        return True, service.doctor(self.sdk_root)
+        return True, service.doctor(self._default_sdk_root())
 
     def _tool_describe(self, params: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
         return True, service.describe(self._cwd(params), params.get("project"), params.get("app"))
 
     def _tool_validate(self, params: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
-        return True, service.validate(self._cwd(params), params.get("project"), params.get("app"))
+        return True, service.validate(
+            self._cwd(params),
+            params.get("project"),
+            params.get("app"),
+            sdk_root=self.context.sdk_root,
+        )
 
     def _tool_build(self, params: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
         request = BuildRequest(
@@ -142,7 +155,11 @@ class McpServer:
 
     def _tool_flash_plan(self, params: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
         plan = service.flash_plan(
-            self.root, params.get("project"), params.get("app"), params.get("tool")
+            self.root,
+            params.get("project"),
+            params.get("app"),
+            params.get("tool"),
+            params.get("probe"),
         )
         return bool(plan.get("ok")), plan
 
@@ -150,9 +167,13 @@ class McpServer:
         if not self.context.allow_write:
             return False, {"ok": False, "error": "server started read-only"}
         plan = service.flash_plan(
-            self.root, params.get("project"), params.get("app"), params.get("tool")
+            self.root,
+            params.get("project"),
+            params.get("app"),
+            params.get("tool"),
+            params.get("probe"),
         )
-        result = service.flash_execute(plan, bool(params.get("confirm")))
+        result = service.flash_execute(plan, params.get("confirm"))
         return bool(result.get("ok")), result
 
     def _dispatch(self, name: str, params: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
