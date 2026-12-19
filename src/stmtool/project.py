@@ -291,14 +291,27 @@ def validate_sdk_compat(sdk_root: Path, *, needs_kconfig: bool = True) -> None:
         )
 
 
-def list_templates(sdk_root: Path) -> list[dict[str, str]]:
-    """Enumerate all templates under ``sdk_root/templates`` with metadata."""
-    templates_dir = sdk_root / "templates"
-    result: list[dict[str, str]] = []
+_FAMILY_DIRS = {"f4": "stm32f4", "g0": "stm32g0"}
 
+
+@dataclass(frozen=True)
+class _TemplateEntry:
+    name: str
+    description: str
+    category: str
+    family: str
+    path: Path
+    families: tuple[str, ...]
+    dir_family: str | None
+
+
+def _scan_templates(sdk_root: Path) -> list[_TemplateEntry]:
+    templates_dir = sdk_root / "templates"
+    entries: list[_TemplateEntry] = []
     for category_dir in sorted(templates_dir.iterdir()):
         if not category_dir.is_dir():
             continue
+        dir_family = _FAMILY_DIRS.get(category_dir.name)
         for tpl_dir in sorted(category_dir.iterdir()):
             if not tpl_dir.is_dir():
                 continue
@@ -308,39 +321,102 @@ def list_templates(sdk_root: Path) -> list[dict[str, str]]:
             with open(meta_path, "rb") as f:
                 meta = tomllib.load(f)
             tpl = meta.get("template", {})
-            result.append(
-                {
-                    "name": tpl.get("name", ""),
-                    "description": tpl.get("description", ""),
-                    "category": tpl.get("category", ""),
-                }
+            if not isinstance(tpl, dict):
+                continue
+            raw_families = tpl.get("families", [])
+            families = (
+                tuple(str(item) for item in raw_families) if isinstance(raw_families, list) else ()
             )
+            if dir_family is not None:
+                family = dir_family
+            elif len(families) == 1 and families[0] != "*":
+                family = families[0]
+            else:
+                family = "*"
+            entries.append(
+                _TemplateEntry(
+                    name=str(tpl.get("name", "")),
+                    description=str(tpl.get("description", "")),
+                    category=str(tpl.get("category", "")),
+                    family=family,
+                    path=tpl_dir,
+                    families=families,
+                    dir_family=dir_family,
+                )
+            )
+    return entries
 
-    return result
+
+def list_templates(sdk_root: Path) -> list[dict[str, str]]:
+    """Enumerate all templates under ``sdk_root/templates`` with metadata."""
+    return [
+        {
+            "name": entry.name,
+            "description": entry.description,
+            "category": entry.category,
+            "family": entry.family,
+        }
+        for entry in _scan_templates(sdk_root)
+    ]
 
 
-def discover_template(sdk_root: Path, template_name: str) -> Path:
+def template_names(
+    sdk_root: Path,
+    incomplete: str = "",
+    chip: str | None = None,
+) -> list[str]:
+    """Return matching template names, optionally filtered by chip family."""
+    family: str | None = None
+    if chip:
+        normalized = chip.upper()
+        if _CHIP_RE.match(normalized):
+            family = chip_family(normalized)
+    names: list[str] = []
+    for entry in _scan_templates(sdk_root):
+        if family is not None:
+            if entry.dir_family is not None:
+                if entry.dir_family != family:
+                    continue
+            elif entry.families and "*" not in entry.families and family not in entry.families:
+                continue
+        if entry.name and entry.name.startswith(incomplete) and entry.name not in names:
+            names.append(entry.name)
+    return names
+
+
+def discover_template(sdk_root: Path, template_name: str, family: str | None = None) -> Path:
     """Resolve ``template_name`` to its directory under ``sdk_root/templates``."""
-    templates_dir = sdk_root / "templates"
-    available: list[str] = []
+    entries = _scan_templates(sdk_root)
+    has_family_dirs = any(entry.dir_family is not None for entry in entries)
+    if family is not None and has_family_dirs:
+        candidates = [entry for entry in entries if entry.dir_family == family]
+        for entry in candidates:
+            if entry.name == template_name:
+                return entry.path
+        others = sorted(
+            {entry.dir_family or entry.family for entry in entries if entry.name == template_name}
+        )
+        available = ", ".join(sorted({entry.name for entry in candidates}))
+        if others:
+            raise RuntimeError(
+                t(
+                    "template_family_unavailable",
+                    name=template_name,
+                    family=family,
+                    available=available,
+                    other=", ".join(others),
+                )
+            )
+        raise RuntimeError(t("template_not_found", name=template_name, available=available))
 
-    for category_dir in sorted(templates_dir.iterdir()):
-        if not category_dir.is_dir():
-            continue
-        for tpl_dir in sorted(category_dir.iterdir()):
-            if not tpl_dir.is_dir():
-                continue
-            meta_path = tpl_dir / "template.toml"
-            if not meta_path.exists():
-                continue
-            with open(meta_path, "rb") as f:
-                meta = tomllib.load(f)
-            name = meta.get("template", {}).get("name", "")
-            available.append(name)
-            if name == template_name:
-                return tpl_dir
-
-    raise RuntimeError(t("template_not_found", name=template_name, available=", ".join(available)))
+    available_names: list[str] = []
+    for entry in entries:
+        available_names.append(entry.name)
+        if entry.name == template_name:
+            return entry.path
+    raise RuntimeError(
+        t("template_not_found", name=template_name, available=", ".join(available_names))
+    )
 
 
 def _render_template(
@@ -431,11 +507,11 @@ def create_project(
     """
     del with_claude
     sdk_root = resolve_sdk_root()
-    tpl_dir = discover_template(sdk_root, template_name)
 
     chip = chip.upper()
     if not _CHIP_RE.match(chip):
         raise ValueError(t("invalid_chip", chip=chip))
+    tpl_dir = discover_template(sdk_root, template_name, chip_family(chip))
 
     with open(tpl_dir / "template.toml", "rb") as f:
         meta = tomllib.load(f)

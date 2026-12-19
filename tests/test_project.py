@@ -9,6 +9,7 @@ import pytest
 
 from stmtool.project import (
     _is_sdk_root,
+    chip_family,
     create_project,
     discover_template,
     list_templates,
@@ -32,6 +33,7 @@ def test_list_templates_reads_metadata(tmp_template_dir: Path) -> None:
         "name": "blink",
         "description": "LED blink demo",
         "category": "bare-metal",
+        "family": "*",
     }
 
 
@@ -261,3 +263,76 @@ def test_create_project_wildcard_family_accepts_any_chip(
     )
     out = create_project("demo", "STM32G070RB", "blink")
     assert out.is_dir()
+
+
+def test_list_templates_reports_families(family_sdk_env: Path) -> None:
+    items = list_templates(family_sdk_env)
+    assert [(item["family"], item["name"]) for item in items] == [
+        ("stm32f4", "blink"),
+        ("stm32f4", "blink-rtos"),
+        ("stm32f4", "unit-test-demo"),
+        ("stm32g0", "blink"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("chip", "top", "dirname"),
+    [
+        ("STM32F407VG", "f4", "blink"),
+        ("STM32G0B1CC", "g0", "blink"),
+    ],
+)
+def test_create_project_resolves_blink_by_chip_family(
+    family_sdk_env: Path,
+    project_workdir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    chip: str,
+    top: str,
+    dirname: str,
+) -> None:
+    _silence_git(monkeypatch)
+    out = create_project("demo", chip, "blink")
+    cmake = (out / "CMakeLists.txt").read_text()
+    assert f"# family {chip_family(chip)}" in cmake
+    main = (out / "src" / "main.cpp").read_text()
+    assert f"template {top}/{dirname}" in main
+    agents = (out / "AGENTS.md").read_text()
+    assert f"Template {top}/{dirname} for {chip}." in agents
+
+
+def test_discover_template_rejects_name_from_other_family(family_sdk_env: Path) -> None:
+    with pytest.raises(RuntimeError, match="stm32g0"):
+        discover_template(family_sdk_env, "blink-rtos", "stm32g0")
+    with pytest.raises(RuntimeError, match="blink-rtos"):
+        create_project("demo", "STM32G0B1CC", "blink-rtos")
+
+
+def test_create_project_resolves_blink_rtos_for_f4(
+    family_sdk_env: Path,
+    project_workdir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _silence_git(monkeypatch)
+    out = create_project("rtos-demo", "STM32F407VG", "blink-rtos")
+    assert "template f4/blink-rtos" in (out / "src" / "main.cpp").read_text()
+    assert "CONFIG_STM32_USE_FREERTOS=y" in (out / ".config").read_text()
+
+
+def test_old_sdk_template_names_still_resolve(
+    tmp_template_dir: Path,
+    stmsdk_env: Path,
+    project_workdir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    legacy = tmp_template_dir.parents[1] / "freertos" / "blink"
+    legacy.mkdir(parents=True)
+    (legacy / "template.toml").write_text(
+        '[template]\nname = "freertos-blink"\ndescription = "rtos"\n'
+        'category = "freertos"\nfamilies = ["*"]\n'
+    )
+    (legacy / "main.cpp").write_text("int main() { return 0; }\n")
+    _silence_git(monkeypatch)
+    out = create_project("legacy-rtos", "STM32F407VG", "freertos-blink")
+    assert out.is_dir()
+    assert discover_template(stmsdk_env, "blink") == tmp_template_dir
+    assert discover_template(stmsdk_env, "freertos-blink") == legacy

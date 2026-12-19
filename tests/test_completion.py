@@ -7,7 +7,12 @@ from unittest.mock import patch
 
 import pytest
 
-from stmtool.completions import complete_chip, complete_flash_tool, complete_template
+from stmtool.completions import (
+    complete_chip,
+    complete_flash_tool,
+    complete_template,
+    complete_template_cli,
+)
 
 
 def test_complete_chip_prefix_match() -> None:
@@ -91,3 +96,28 @@ def test_complete_board_reads_catalog_and_fallback(tmp_path: Path) -> None:
     validate_chip_supported(sdk, "STM32F407VG")
     with pytest.raises(ValueError, match="not supported"):
         validate_chip_supported(sdk, "STM32G0B1CC")
+
+
+def test_complete_template_filters_by_chip_family(family_sdk: Path) -> None:
+    with patch("stmtool.completions.resolve_sdk_root", return_value=family_sdk):
+        assert complete_template("", chip="STM32F407VG") == [
+            "blink",
+            "blink-rtos",
+            "unit-test-demo",
+        ]
+        assert complete_template("", chip="STM32G0B1CC") == ["blink"]
+
+
+def test_complete_template_without_chip_deduplicates_names(family_sdk: Path) -> None:
+    with patch("stmtool.completions.resolve_sdk_root", return_value=family_sdk):
+        assert complete_template("bl") == ["blink", "blink-rtos"]
+
+
+def test_complete_template_cli_reads_chip_from_context(family_sdk: Path) -> None:
+    class _Ctx:
+        def __init__(self) -> None:
+            self.params: dict[str, str] = {"chip": "STM32G0B1CC"}
+            self.args: list[str] = []
+
+    with patch("stmtool.completions.resolve_sdk_root", return_value=family_sdk):
+        assert complete_template_cli(_Ctx(), [], "") == ["blink"]

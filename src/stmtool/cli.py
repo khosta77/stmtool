@@ -27,7 +27,11 @@ from stmtool.builder import (
     plan_build,
     run_build,
 )
-from stmtool.completions import complete_chip, complete_flash_tool, complete_template
+from stmtool.completions import (
+    complete_chip,
+    complete_flash_tool,
+    complete_template_cli,
+)
 from stmtool.config import (
     ManifestError,
     Selection,
@@ -82,7 +86,7 @@ def project_create(
     name: str = typer.Argument(..., help=t("project_name_help")),
     chip: str = typer.Option(..., "--chip", help=t("chip_help"), autocompletion=complete_chip),
     template: str = typer.Option(
-        "blink", "--template", help=t("template_help"), autocompletion=complete_template
+        "blink", "--template", help=t("template_help"), autocompletion=complete_template_cli
     ),
     with_claude: bool = typer.Option(False, "--with-claude", help=t("create_claude_help")),
 ) -> None:
@@ -113,12 +117,13 @@ def project_templates() -> None:
         raise typer.Exit(code=1)
 
     table = Table(title="Available templates")
+    table.add_column("Family", style="cyan")
     table.add_column("Name", style="bold")
     table.add_column("Category")
     table.add_column("Description")
 
     for tpl in templates:
-        table.add_row(tpl["name"], tpl["category"], tpl["description"])
+        table.add_row(tpl["family"], tpl["name"], tpl["category"], tpl["description"])
 
     console.print(table)
 

@@ -53,3 +53,42 @@ def clean_stmtool_lang(monkeypatch: pytest.MonkeyPatch) -> None:
     """Force English locale so message assertions are stable."""
     monkeypatch.setenv("STMTOOL_LANG", "en")
     os.environ["STMTOOL_LANG"] = "en"
+
+
+@pytest.fixture
+def family_sdk(tmp_path: Path) -> Path:
+    """SDK checkout with family-scoped templates (f4/g0 layout)."""
+    sdk = tmp_path / "sdk-family"
+    (sdk / "sdk").mkdir(parents=True)
+    templates = sdk / "templates"
+    specs = [
+        ("f4", "blink", "blink", "bare-metal", "stm32f4"),
+        ("f4", "blink-rtos", "blink-rtos", "freertos", "stm32f4"),
+        ("f4", "unit-test-demo", "unit-test-demo", "bare-metal", "stm32f4"),
+        ("g0", "blink", "blink", "bare-metal", "stm32g0"),
+    ]
+    for top, dirname, name, category, family in specs:
+        tpl = templates / top / dirname
+        tpl.mkdir(parents=True)
+        (tpl / "template.toml").write_text(
+            f'[template]\nname = "{name}"\ndescription = "{name} demo"\n'
+            f'category = "{category}"\nfamilies = ["{family}"]\n'
+        )
+        (tpl / "CMakeLists.txt.template").write_text(
+            f"# family {family}\nproject(@PROJECT_NAME@)\n"
+        )
+        (tpl / "main.cpp").write_text(f"// template {top}/{dirname}\nint main() {{ return 0; }}\n")
+        (tpl / "AGENTS.md.template").write_text(
+            f"# @PROJECT_NAME@\nTemplate {top}/{dirname} for @STM32_CHIP@.\n"
+        )
+        if (top, dirname) == ("f4", "blink-rtos"):
+            (tpl / "defconfig").write_text("CONFIG_STM32_USE_FREERTOS=y\n")
+    return sdk
+
+
+@pytest.fixture
+def family_sdk_env(family_sdk: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """Point ``STMSDK_PATH`` at the family-scoped template fixture."""
+    monkeypatch.setenv("STMSDK_PATH", str(family_sdk))
+    yield family_sdk
+    monkeypatch.delenv("STMSDK_PATH", raising=False)

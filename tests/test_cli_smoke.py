@@ -89,6 +89,57 @@ def test_project_create_help_mentions_agents_default() -> None:
     assert "--with-claude" in result.stdout
 
 
+def test_project_templates_lists_all_four_family_entries(family_sdk_env: Path) -> None:
+    result = runner.invoke(app, ["project", "templates"])
+    assert result.exit_code == 0
+    assert "stm32f4" in result.stdout
+    assert "stm32g0" in result.stdout
+    assert "blink-rtos" in result.stdout
+    assert "unit-test-demo" in result.stdout
+
+
+@pytest.mark.parametrize("flag", [False, True])
+@pytest.mark.parametrize(
+    ("chip", "top", "dirname"),
+    [("STM32F407VG", "f4", "blink"), ("STM32G0B1CC", "g0", "blink")],
+)
+def test_project_create_selects_family_template(
+    family_sdk_env: Path,
+    project_workdir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flag: bool,
+    chip: str,
+    top: str,
+    dirname: str,
+) -> None:
+    monkeypatch.setattr("stmtool.project.subprocess.run", lambda *a, **kw: None)
+    args = ["project", "create", "demo", "--chip", chip]
+    if flag:
+        args.extend(["--template", "blink"])
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.stdout
+    out = project_workdir / "demo"
+    assert f"template {top}/{dirname}" in (out / "src" / "main.cpp").read_text()
+    assert f"Template {top}/{dirname} for {chip}." in (out / "AGENTS.md").read_text()
+    assert (out / "CLAUDE.md").read_text() == "@AGENTS.md\n"
+
+
+def test_project_create_rejects_template_from_other_family(
+    family_sdk_env: Path,
+    project_workdir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("stmtool.project.subprocess.run", lambda *a, **kw: None)
+    result = runner.invoke(
+        app,
+        ["project", "create", "demo", "--chip", "STM32G0B1CC", "--template", "blink-rtos"],
+    )
+    assert result.exit_code == 1
+    assert "blink-rtos" in result.stdout
+    assert "stm32g0" in result.stdout
+    assert not (project_workdir / "demo").exists()
+
+
 def test_doctor_handles_missing_tools() -> None:
     with patch("stmtool.cli.subprocess.run", side_effect=FileNotFoundError):
         result = runner.invoke(app, ["doctor"])

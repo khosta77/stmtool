@@ -159,6 +159,16 @@ _STRINGS: dict[str, dict[str, str]] = {
         "en": "Error: template '{name}' not found. Available: {available}",
         "ru": "Ошибка: шаблон '{name}' не найден. Доступные: {available}",
     },
+    "template_family_unavailable": {
+        "en": (
+            "Error: template '{name}' is not available for family '{family}' "
+            "(available: {available}; found only for: {other})"
+        ),
+        "ru": (
+            "Ошибка: шаблон '{name}' недоступен для семейства '{family}' "
+            "(доступные: {available}; найден только для: {other})"
+        ),
+    },
     "invalid_chip": {
         "en": "Error: invalid chip format '{chip}'",
         "ru": "Ошибка: неверный формат чипа '{chip}'",
